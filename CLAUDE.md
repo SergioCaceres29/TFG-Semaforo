@@ -133,7 +133,7 @@ Reglas de dependencia (§4.1 del TFG):
 - **Mapeo de clases del modelo**: índice 0 = auto, 1 = camión, 2 = moto (orden alfabético de la exportación de Roboflow; debe coincidir con `dataset/data.yaml` y `best.pt`). Camión incluye ómnibus (RN-02).
 - **Interfaz: tkinter** (biblioteca estándar, sin Pillow ni otros paquetes). Barra lateral izquierda con acceso a todos los módulos; panel principal con 3 tarjetas, una por carril, con su video, conteo por clase y, **solo durante la demostración**, su semáforo dibujado en un `Canvas`; debajo, panel de comparación de los dos planes. Los cuadros se muestran en `tk.PhotoImage` a partir de bytes PPM generados con `cv2.imencode` en `visualizacion.py`. El análisis corre en un hilo aparte y se comunica con la interfaz mediante `queue.Queue` + `after()` (tkinter no es seguro entre hilos). Trazado de zonas sobre un `Canvas` de tkinter.
 - **Esquema con 3 videos** (aprobado 28/10/2026): `ejecucion` no tiene `id_video`; los tres videos van en `ejecucion_video(id_ejecucion, id_video, posicion 1..3)`. Ver `docs/specs/diseno.md` §5.
-- **Esquema, cambios del Word nov/2026**: `ejecucion.estado` sin `Pausada` (aplicado en HU-08). Pendiente para RF-12: `evento_fase.tipo_plan` (RECOMENDADO/FIJO) y `evento_fase.marca_tiempo` en segundos de simulación; avisar antes de aplicarlo.
+- **Esquema, cambios del Word nov/2026**: `ejecucion.estado` sin `Pausada` (aplicado en HU-08). `evento_fase.tipo_plan` (RECOMENDADO/FIJO) y `evento_fase.marca_tiempo` en segundos de simulación (aplicado en RF-12, 27/11/2026).
 - **Rendimiento con 3 videos** (A CONFIRMAR al medir RNF-03): detección en lote de los 3 cuadros; si no alcanza, detectar cada *k* cuadros pero siempre en el cuadro de cierre del intervalo. RNF-03 mide solo el análisis.
 
 ## 7. Estado y avance (actualizar al cerrar cada HU)
@@ -143,7 +143,7 @@ Reglas de dependencia (§4.1 del TFG):
 | 0 | 19/10–29/10 | Entorno, dataset, entrenamiento en Colab, `best.pt` · adelanto: esqueleto visual de la interfaz (semáforos simulados) | en curso |
 | 1 | 30/10–09/11 | HU-01, HU-02, **HU-08**, RF-10 (+ conteo manual de referencia, tarea QA) | en curso · HU-01, HU-02, RF-10 y HU-08 aprobadas (15/11; CP-01, 02, 03, 10, 11, 21, 25 OK) · PR a `develop`, uno por rama · falta el conteo manual de referencia (QA) |
 | 2 | 10/11–20/11 | HU-03, HU-04 (sprint sin holgura) | en curso · HU-03 aprobada (17/11; CP-04, CP-05 OK; CP-17 manual en Colab, CP-20 en la integración) · HU-04 aprobada (20/11, PR #8; CP-06 OK; CP-18 manual al cierre con RF-15) |
-| 3 | 21/11–01/12 | HU-05, HU-06, RF-12 (generación de ambos planes) | en curso · reglas de generación confirmadas (20/11, `diseno.md` §4.1) · HU-05 aprobada (21/11, PR #9; CP-07 OK) · HU-06 implementada (23/11; CP-08 OK, 19 pruebas), pendiente de aprobación · falta RF-12 |
+| 3 | 21/11–01/12 | HU-05, HU-06, RF-12 (generación de ambos planes) | en curso · reglas de generación confirmadas (20/11, `diseno.md` §4.1) · HU-05 aprobada (21/11, PR #9; CP-07 OK) · HU-06 aprobada (27/11, PR #10; CP-08 OK) · RF-12 implementada (27/11; CP-12 OK, 11 pruebas), pendiente de aprobación |
 | 4 | 02/12–10/12 | HU-07, **HU-09** (demostración y comparación, RF-16, RF-17), integración (80 %: 14 de 17 RF) | pendiente |
 | Cierre | > 10/12 | RF-13, RF-14, RF-15, Etapa 4 (≥ 80 % de CP aprobados) | pendiente |
 

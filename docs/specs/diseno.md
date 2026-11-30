@@ -9,6 +9,8 @@ InterfazPrincipal: seleccionar_archivo(posicion), trazar_zonas(posicion), config
                    cancelar_analisis(), elegir_plan(tipo_plan), reproducir(), pausar(), detener(), cambiar_velocidad(factor),
                    mostrar_estados(estados), mostrar_comparacion(metricas)
 GestorEjecucion  (-id_ejecucion: int): analizar(videos, parametros), cancelar(), generar_planes()
+                   (generar_planes ya existe como función de nucleo.py, RF-12: generar_planes(repositorio, id_ejecucion,
+                   parametros, duracion) -> {TipoPlan: list[EventoFase]}; GestorEjecucion la usará en la integración)
 GestorDemostracion: cargar_plan(id_ejecucion, tipo_plan), reproducir(), pausar(), detener(), cambiar_velocidad(factor)
 LectorVideo      : abrir(ruta) -> bool, leer_cuadro() -> (cuadro, marca_tiempo), ir_a_cuadro(n), obtener_metadatos(), cerrar()
 Detector         (-umbral_confianza: float): cargar_modelo(pesos), detectar(cuadros) -> list[list[Deteccion]], filtrar_por_clase()
@@ -20,8 +22,9 @@ MotorDecision    (parametros: Parametros): generar_plan_recomendado(demanda, dur
 ControladorSemaforo (parametros, carril_inicial=1): solicitar_transicion(carril) -> bool, avanzar(), verificar_tiempos(),
                    obtener_estados(), tiempos_rojo(); atributos t_sim, t_video[p], cambios: list[CambioEstado]
 Visualizador     : dibujar_detecciones(), dibujar_zonas(), dibujar_conteos(), dibujar_estado_semaforico()
-RepositorioSQLite: insertar_ejecucion(), actualizar_estado_ejecucion(), insertar_conteo(), insertar_evento_fase(),
-                   consultar_conteos(), consultar_plan(id_ejecucion, tipo_plan), exportar_csv()
+RepositorioSQLite: insertar_ejecucion(), actualizar_estado_ejecucion(), insertar_conteo(),
+                   insertar_evento_fase(id_ejecucion, eventos) (ambos planes en una transacción), consultar_conteos(),
+                   consultar_plan(id_ejecucion, tipo_plan) -> list[EventoFase], zonas_por_posicion(id_ejecucion), exportar_csv()
 ValidadorResultados: cargar_conteo_manual(), calcular_metricas(), calcular_comparacion_planes(), generar_reporte()
 ```
 
@@ -203,7 +206,7 @@ CREATE TABLE IF NOT EXISTS conteo (                 -- solo inserción (RNF-09)
 CREATE TABLE IF NOT EXISTS evento_fase (            -- solo inserción (RNF-09)
     id_evento        INTEGER PRIMARY KEY,
     id_ejecucion     INTEGER NOT NULL REFERENCES ejecucion(id_ejecucion),
-    tipo_plan        TEXT NOT NULL CHECK (tipo_plan IN ('RECOMENDADO','FIJO')),   -- nuevo (RF-12, RF-17)
+    tipo_plan        TEXT NOT NULL CHECK (tipo_plan IN ('RECOMENDADO','FIJO')),   -- RF-12, RF-17 (aplicado en RF-12)
     id_zona          INTEGER NOT NULL REFERENCES zona_virtual(id_zona),
     estado           TEXT NOT NULL CHECK (estado IN ('VERDE','AMARILLO','ROJO')),
     marca_tiempo     REAL NOT NULL,          -- segundos de SIMULACIÓN del plan (no del video)
@@ -248,7 +251,7 @@ Notas:
 - Cada conteo se confirma (`commit`) al cierre de su intervalo, para que una interrupción no pierda lo ya guardado (HU-08 CA-04).
 - Cambio aprobado el 28/10/2026: `ejecucion` ya no tiene `id_video`; los tres videos se asocian en `ejecucion_video` (posición 1–3 = carril en la interfaz). Cada video tiene una sola fila en `zona_virtual`.
 - `ejecucion.estado` sí se actualiza (Creada → EnEjecucion → Finalizada/Abortada); solo `conteo` y `evento_fase` son de solo inserción. Los controles de la demostración no cambian este estado.
-- **Cambios del diccionario de datos del Word (Tabla 18, nov/2026)**: `evento_fase.tipo_plan` (RECOMENDADO/FIJO) y `marca_tiempo` en segundos de simulación; `ejecucion.estado` sin `Pausada`. Estado: `ejecucion.estado` sin `Pausada` **aplicado** en HU-08 (esquema.sql y `EstadoEjecucion`). `evento_fase.tipo_plan` **pendiente**: se aplica al empezar RF-12, avisando antes. Como `CREATE TABLE IF NOT EXISTS` no altera tablas existentes, una base `semaforo.db` creada antes de un cambio conserva la definición vieja: recrearla antes de RF-12 (solo tiene datos de desarrollo).
+- **Cambios del diccionario de datos del Word (Tabla 18, nov/2026)**: `evento_fase.tipo_plan` (RECOMENDADO/FIJO) y `marca_tiempo` en segundos de simulación; `ejecucion.estado` sin `Pausada`. Estado: `ejecucion.estado` sin `Pausada` **aplicado** en HU-08 (esquema.sql y `EstadoEjecucion`). `evento_fase.tipo_plan` y el comentario de `marca_tiempo` **aplicados** en RF-12 (27/11/2026, esquema.sql). Como `CREATE TABLE IF NOT EXISTS` no altera tablas existentes, una base `semaforo.db` creada antes de un cambio conserva la definición vieja: se recreó la base de desarrollo en RF-12 (solo tenía datos de desarrollo).
 - Unidades de tiempo: `conteo`, `conteo_manual` y `video` en segundos del video; `evento_fase` en segundos de simulación.
 - Mapeo índice del modelo → `clase_vehiculo.id_clase`: 0 → 1 (auto), 1 → 3 (camion), 2 → 2 (moto). El índice sigue el orden alfabético de Roboflow; `id_clase` se resuelve por `descripcion`, no por el índice.
 
