@@ -1,4 +1,5 @@
-"""Pruebas de persistencia.py: zonas (HU-02, RF-03), ejecuciones y conteos (HU-08, RF-11, RNF-09)."""
+"""Pruebas de persistencia.py: zonas (HU-02, RF-03), ejecuciones y conteos (HU-08, RF-11, RNF-09) y eventos de
+fase de los planes (RF-12)."""
 
 import sqlite3
 import tempfile
@@ -9,9 +10,12 @@ from semaforo.modelos import (
     Clase,
     ErrorConfiguracion,
     EstadoEjecucion,
+    EstadoSemaforo,
+    EventoFase,
     MetadatosVideo,
     Parametros,
     RegistroConteo,
+    TipoPlan,
     Zona,
 )
 from semaforo.persistencia import RepositorioSQLite
@@ -223,6 +227,84 @@ class TestRegistroConteos(unittest.TestCase):
         self.repo.insertar_conteo(id_ejecucion, self.zonas[2], {Clase.AUTO: 1}, 0.0, 10.0)
         with self.assertRaises(ErrorConfiguracion):
             self.repo.eliminar_zona(self.videos[2])
+
+
+VERDE, AMARILLO, ROJO = EstadoSemaforo.VERDE, EstadoSemaforo.AMARILLO, EstadoSemaforo.ROJO
+
+
+def plan_corto(tipo: TipoPlan) -> list[EventoFase]:
+    """Plan de 20 s de simulación armado a mano: el carril 1 cede el verde al 2 a los 10 s (7 s + 3 s de amarillo)."""
+    return [EventoFase(tipo, 1, VERDE, 0, 7, 4), EventoFase(tipo, 2, ROJO, 0, 10, 0),
+            EventoFase(tipo, 3, ROJO, 0, 20, 1), EventoFase(tipo, 1, AMARILLO, 7, 3, 4),
+            EventoFase(tipo, 1, ROJO, 10, 10, 4), EventoFase(tipo, 2, VERDE, 10, 10, 6)]
+
+
+class TestRegistroEventosFase(unittest.TestCase):
+    """RF-12 (CP-12): los planes generados se guardan en evento_fase, solo por inserción."""
+
+    def setUp(self):
+        self.repo = RepositorioSQLite()
+        self.videos, self.zonas = preparar_carriles(self.repo)
+        self.id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+
+    def tearDown(self):
+        self.repo.cerrar()
+
+    def test_cp12_cada_cambio_con_tipo_carril_instante_duracion_y_demanda(self):
+        """RF-12: cada evento guarda tipo de plan, zona del carril, estado, instante (s de simulación),
+        duración y demanda asociada, asociado a su ejecución (RN-09)."""
+        self.repo.insertar_evento_fase(self.id_ejecucion, plan_corto(TipoPlan.RECOMENDADO))
+        filas = self.repo._conexion.execute(
+            "SELECT id_ejecucion, tipo_plan, id_zona, estado, marca_tiempo, duracion, demanda_asociada"
+            " FROM evento_fase ORDER BY id_evento").fetchall()
+        self.assertEqual(len(filas), 6)
+        self.assertEqual(filas[0], (self.id_ejecucion, "RECOMENDADO", self.zonas[1], "VERDE", 0.0, 7, 4))
+        self.assertEqual(filas[-1], (self.id_ejecucion, "RECOMENDADO", self.zonas[2], "VERDE", 10.0, 10, 6))
+
+    def test_cp12_plan_guardado_se_recupera_igual(self):
+        """RF-12, CU-06: consultar_plan devuelve los eventos tal como se generaron, en el mismo orden."""
+        plan = plan_corto(TipoPlan.RECOMENDADO)
+        self.repo.insertar_evento_fase(self.id_ejecucion, plan)
+        self.assertEqual(self.repo.consultar_plan(self.id_ejecucion, TipoPlan.RECOMENDADO), plan)
+
+    def test_cp12_ambos_planes_se_consultan_por_tipo_y_ejecucion(self):
+        """RF-12, RF-17: los dos planes de una ejecución conviven y se consultan por separado."""
+        recomendado, fijo = plan_corto(TipoPlan.RECOMENDADO), plan_corto(TipoPlan.FIJO)
+        self.repo.insertar_evento_fase(self.id_ejecucion, recomendado + fijo)
+        otra = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        self.assertEqual(self.repo.consultar_plan(self.id_ejecucion, TipoPlan.RECOMENDADO), recomendado)
+        self.assertEqual(self.repo.consultar_plan(self.id_ejecucion, TipoPlan.FIJO), fijo)
+        self.assertEqual(self.repo.consultar_plan(otra, TipoPlan.FIJO), [])
+
+    def test_cp12_plan_se_guarda_completo_o_no_se_guarda(self):
+        """RF-12, RNF-09: el plan se inserta en una sola transacción; si un evento falla no queda a medias."""
+        plan = plan_corto(TipoPlan.FIJO) + [EventoFase(TipoPlan.FIJO, 3, VERDE, 20, 0, -1)]
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.repo.insertar_evento_fase(self.id_ejecucion, plan)
+        self.assertEqual(self.repo.consultar_plan(self.id_ejecucion, TipoPlan.FIJO), [])
+
+    def test_cp12_tipo_plan_invalido_lo_rechaza_la_base(self):
+        """RF-12: la base solo admite los tipos de plan RECOMENDADO y FIJO."""
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.repo._conexion.execute(
+                "INSERT INTO evento_fase (id_ejecucion, tipo_plan, id_zona, estado, marca_tiempo, duracion,"
+                " demanda_asociada) VALUES (?, 'OTRO', ?, 'VERDE', 0, 10, 0)",
+                (self.id_ejecucion, self.zonas[1]))
+
+    def test_cp12_carril_sin_zona_no_se_registra(self):
+        """RN-09: cada evento necesita la zona de su carril; si falta, error controlado y nada guardado."""
+        sin_zona = self.repo.registrar_video(metadatos("carril4.mp4"))
+        id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, {**self.videos, 3: sin_zona}, VERSION_MODELO)
+        with self.assertRaisesRegex(ErrorConfiguracion, "carril 3"):
+            self.repo.insertar_evento_fase(id_ejecucion, plan_corto(TipoPlan.FIJO))
+        self.assertEqual(self.repo.consultar_plan(id_ejecucion, TipoPlan.FIJO), [])
+
+    def test_cp25_evento_fase_es_de_solo_insercion(self):
+        """RNF-09: los triggers bloquean UPDATE y DELETE sobre evento_fase."""
+        self.repo.insertar_evento_fase(self.id_ejecucion, plan_corto(TipoPlan.FIJO))
+        for sentencia in ("UPDATE evento_fase SET duracion = 99", "DELETE FROM evento_fase"):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "RNF-09"):
+                self.repo._conexion.execute(sentencia)
 
 
 if __name__ == "__main__":

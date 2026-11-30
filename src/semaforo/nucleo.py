@@ -1,8 +1,8 @@
 """Núcleo (CU-02): único módulo que coordina a los demás.
 
 Por ahora cubre la carga y validación de los tres videos (HU-01), la definición y
-persistencia de sus zonas (HU-02) y la configuración de parámetros (RF-10). `GestorEjecucion` y el bucle de cuadros se
-agregan en la integración (Sprint 4).
+persistencia de sus zonas (HU-02), la configuración de parámetros (RF-10) y la generación y registro de los planes al
+terminar el análisis (HU-06, RF-12). `GestorEjecucion` y el bucle de cuadros se agregan en la integración (Sprint 4).
 """
 
 from __future__ import annotations
@@ -18,12 +18,17 @@ import numpy as np
 from semaforo.captura import LectorVideo
 from semaforo import configuracion
 from semaforo.configuracion import leer_parametros, validar_zona
+from semaforo.decision import MotorDecision, agrupar_demanda
 from semaforo.modelos import (
     NUM_CARRILES,
     POSICIONES_CARRIL,
+    ErrorConfiguracion,
     ErrorVideo,
+    EstadoEjecucion,
+    EventoFase,
     MetadatosVideo,
     Parametros,
+    TipoPlan,
     Zona,
 )
 from semaforo.persistencia import RepositorioSQLite
@@ -133,3 +138,28 @@ class GestorZonas:
 def crear_gestor_zonas(ruta: Path | str = RUTA_BASE_DATOS) -> GestorZonas:
     """Gestor de zonas sobre la base indicada (las pruebas usan ":memory:")."""
     return GestorZonas(RepositorioSQLite(ruta))
+
+
+def generar_planes(repositorio: RepositorioSQLite, id_ejecucion: int, parametros: Parametros,
+                   duracion: int) -> dict[TipoPlan, list[EventoFase]]:
+    """HU-06, RF-12 (diseno.md §2.2): al terminar el análisis genera los planes RECOMENDADO y FIJO.
+
+    Usa la demanda registrada de cada carril, guarda ambos planes en una sola transacción y recién entonces
+    pasa la ejecución a Finalizada. `duracion` = tramo analizado, en segundos de simulación. Solo se genera
+    desde EnEjecucion: una ejecución abortada no genera planes (regla 5) y una finalizada ya los tiene.
+    """
+    estado = repositorio.estado_ejecucion(id_ejecucion)
+    if estado is EstadoEjecucion.ABORTADA:
+        raise ErrorConfiguracion("El análisis se interrumpió: no se generan planes.")
+    if estado is not EstadoEjecucion.EN_EJECUCION:
+        raise ErrorConfiguracion(f"Los planes se generan al terminar el análisis (estado actual: {estado.value}).")
+    posicion_por_zona = {zona: posicion for posicion, zona in repositorio.zonas_por_posicion(id_ejecucion).items()}
+    demanda = agrupar_demanda(repositorio.consultar_conteos(id_ejecucion), posicion_por_zona)
+    motor = MotorDecision(parametros)
+    planes = {TipoPlan.RECOMENDADO: motor.generar_plan_recomendado(demanda, duracion),
+              TipoPlan.FIJO: motor.generar_plan_fijo(demanda, duracion)}
+    repositorio.insertar_evento_fase(id_ejecucion, [evento for eventos in planes.values() for evento in eventos])
+    repositorio.actualizar_estado_ejecucion(id_ejecucion, EstadoEjecucion.FINALIZADA)
+    registro.info("Ejecución %d: planes generados (%s) y ejecución finalizada", id_ejecucion,
+                  ", ".join(f"{tipo.value} {len(eventos)} eventos" for tipo, eventos in planes.items()))
+    return planes

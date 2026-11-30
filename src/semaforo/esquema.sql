@@ -56,11 +56,12 @@ CREATE TABLE IF NOT EXISTS conteo (                 -- solo inserción (RNF-09)
 CREATE TABLE IF NOT EXISTS evento_fase (            -- solo inserción (RNF-09)
     id_evento        INTEGER PRIMARY KEY,
     id_ejecucion     INTEGER NOT NULL REFERENCES ejecucion(id_ejecucion),
+    tipo_plan        TEXT NOT NULL CHECK (tipo_plan IN ('RECOMENDADO','FIJO')),   -- RF-12, RF-17
     id_zona          INTEGER NOT NULL REFERENCES zona_virtual(id_zona),
     estado           TEXT NOT NULL CHECK (estado IN ('VERDE','AMARILLO','ROJO')),
-    marca_tiempo     REAL NOT NULL,
+    marca_tiempo     REAL NOT NULL,          -- segundos de SIMULACIÓN del plan (no del video)
     duracion         INTEGER NOT NULL CHECK (duracion >= 0),
-    demanda_asociada INTEGER NOT NULL CHECK (demanda_asociada >= 0)
+    demanda_asociada INTEGER NOT NULL CHECK (demanda_asociada >= 0)   -- demanda en el instante del video del carril (RN-11)
 );
 
 CREATE TABLE IF NOT EXISTS conteo_manual (

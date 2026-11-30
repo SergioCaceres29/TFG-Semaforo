@@ -1,7 +1,7 @@
 """Persistencia (HU-08, RF-03, RF-11..14): único módulo con acceso a SQLite.
 
-Cubre videos y zonas virtuales (HU-02), ejecuciones y conteos (HU-08). `conteo` y
-`evento_fase` son de solo inserción (RNF-09); los triggers del esquema lo garantizan.
+Cubre videos y zonas virtuales (HU-02), ejecuciones y conteos (HU-08) y eventos de fase de los planes (RF-12).
+`conteo` y `evento_fase` son de solo inserción (RNF-09); los triggers del esquema lo garantizan.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import astuple
 from datetime import datetime
 from pathlib import Path
@@ -19,9 +19,12 @@ from semaforo.modelos import (
     Clase,
     ErrorConfiguracion,
     EstadoEjecucion,
+    EstadoSemaforo,
+    EventoFase,
     MetadatosVideo,
     Parametros,
     RegistroConteo,
+    TipoPlan,
     Zona,
 )
 
@@ -148,6 +151,43 @@ class RepositorioSQLite:
             " ORDER BY c.intervalo_inicio, c.id_zona, c.id_clase", (id_ejecucion,)).fetchall()
         return [RegistroConteo(id_zona, Clase[descripcion.upper()], cantidad, inicio, fin)
                 for id_zona, descripcion, cantidad, inicio, fin in filas]
+
+    def zonas_por_posicion(self, id_ejecucion: int) -> dict[int, int]:
+        """RN-09: id_zona de cada carril (posición 1..3) de la ejecución, según la zona de su video."""
+        filas = self._conexion.execute(
+            "SELECT ev.posicion, z.id_zona FROM ejecucion_video ev"
+            " JOIN zona_virtual z ON z.id_video = ev.id_video WHERE ev.id_ejecucion = ?",
+            (id_ejecucion,)).fetchall()
+        zonas = dict(filas)
+        faltantes = [str(p) for p in POSICIONES_CARRIL if p not in zonas]
+        if faltantes:
+            raise ErrorConfiguracion(f"Falta la zona virtual del carril {', '.join(faltantes)}.")
+        return zonas
+
+    def insertar_evento_fase(self, id_ejecucion: int, eventos: Iterable[EventoFase]) -> None:
+        """RF-12, RNF-09: inserta los eventos de los planes en una sola transacción y solo por inserción.
+
+        Cada posición de carril se guarda como el id_zona de su video (RN-09); marca_tiempo va en s de simulación.
+        """
+        zonas = self.zonas_por_posicion(id_ejecucion)
+        filas = [(id_ejecucion, e.tipo_plan.value, zonas[e.posicion], e.estado.value, e.marca_tiempo, e.duracion,
+                  e.demanda_asociada) for e in eventos]
+        with self._conexion:
+            self._conexion.executemany(
+                "INSERT INTO evento_fase (id_ejecucion, tipo_plan, id_zona, estado, marca_tiempo, duracion,"
+                " demanda_asociada) VALUES (?, ?, ?, ?, ?, ?, ?)", filas)
+
+    def consultar_plan(self, id_ejecucion: int, tipo_plan: TipoPlan) -> list[EventoFase]:
+        """RF-12, CU-06: eventos de un plan en el orden en que se generaron, con la posición de cada carril."""
+        filas = self._conexion.execute(
+            "SELECT ev.posicion, ef.estado, ef.marca_tiempo, ef.duracion, ef.demanda_asociada"
+            " FROM evento_fase ef"
+            " JOIN zona_virtual z ON z.id_zona = ef.id_zona"
+            " JOIN ejecucion_video ev ON ev.id_ejecucion = ef.id_ejecucion AND ev.id_video = z.id_video"
+            " WHERE ef.id_ejecucion = ? AND ef.tipo_plan = ? ORDER BY ef.id_evento",
+            (id_ejecucion, tipo_plan.value)).fetchall()
+        return [EventoFase(tipo_plan, posicion, EstadoSemaforo(estado), int(marca), duracion, demanda)
+                for posicion, estado, marca, duracion, demanda in filas]
 
     def cerrar(self) -> None:
         """Cierra la conexión con la base."""
