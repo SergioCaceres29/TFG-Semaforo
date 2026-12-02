@@ -5,6 +5,7 @@ oculta (se saltan si no hay entorno gráfico) y cargan mp4 sintéticos.
 """
 
 import tempfile
+import threading
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -20,7 +21,7 @@ from semaforo.interfaz import (
     formatear_tiempo,
     rectangulo_video,
 )
-from semaforo.nucleo import PARAMETROS_INICIALES, crear_gestor_zonas
+from semaforo.nucleo import PARAMETROS_INICIALES, GestorEjecucion, crear_gestor_zonas
 from semaforo.modelos import (
     POSICIONES_CARRIL,
     CambioFase,
@@ -29,6 +30,7 @@ from semaforo.modelos import (
     ProgresoEjecucion,
 )
 from tests.fabrica_videos import CUADROS_PRUEBA, FPS_PRUEBA, crear_corrupto, crear_mp4
+from tests.test_nucleo import ZONA_COMPLETA, DetectorFalso
 
 
 def recorrer_demostracion(duracion: float) -> list:
@@ -89,20 +91,23 @@ class VentanaOculta(unittest.TestCase):
     """Ventana del operador oculta, con base en memoria y mensajes de error interceptados."""
 
     def setUp(self):
+        self._temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporal.cleanup)
+        self.carpeta = Path(self._temporal.name)
         try:
-            self.ventana = InterfazPrincipal(crear_gestor_zonas(":memory:"))
+            self.ventana = self.crear_ventana()
         except tk.TclError as error:
             self.skipTest(f"Sin entorno gráfico: {error}")
         self.ventana.withdraw()
-        self._temporal = tempfile.TemporaryDirectory()
-        self.carpeta = Path(self._temporal.name)
         parche = mock.patch("semaforo.interfaz.messagebox.showerror")
         self.mostrar_error = parche.start()
         self.addCleanup(parche.stop)
 
+    def crear_ventana(self) -> InterfazPrincipal:
+        return InterfazPrincipal(crear_gestor_zonas(":memory:"))
+
     def tearDown(self):
         self.ventana.destroy()
-        self._temporal.cleanup()
 
     def cargar(self, posicion: int, ruta: Path) -> None:
         tarjeta = self.ventana.tarjetas[posicion]
@@ -279,6 +284,86 @@ class TestZonasVirtuales(VentanaOculta):
         self.trazar(1, "Norte")
         self.cargar(1, self.carpeta / "carril1.mp4")
         self.assertEqual(self.ventana.tarjetas[1].zona.nombre_carril, "Norte")
+
+
+class TestAnalisisVentana(VentanaOculta):
+    """CU-02, HU-07 desde la ventana: base en archivo temporal (el análisis usa su propia conexión) y detector
+    simulado (DetectorFalso de test_nucleo)."""
+
+    ESPERA_HILO_SEG = 60
+
+    def crear_ventana(self) -> InterfazPrincipal:
+        self.ruta_base = self.carpeta / "semaforo.db"
+        self.detector = DetectorFalso()
+        return InterfazPrincipal(crear_gestor_zonas(self.ruta_base),
+                                 lambda publicar: GestorEjecucion(publicar, self.ruta_base, lambda _u: self.detector))
+
+    def setUp(self):
+        super().setUp()
+        for nombre in ("showinfo", "showwarning"):
+            parche = mock.patch(f"semaforo.interfaz.messagebox.{nombre}")
+            setattr(self, nombre, parche.start())
+            self.addCleanup(parche.stop)
+        for posicion in POSICIONES_CARRIL:
+            self.cargar(posicion, crear_mp4(self.carpeta / f"carril{posicion}.mp4"))
+
+    def trazar_zonas(self) -> None:
+        for posicion in POSICIONES_CARRIL:
+            editor = self.ventana.tarjetas[posicion].abrir_editor_zona()
+            for x, y in ZONA_COMPLETA:
+                editor.agregar_vertice(x, y)
+            editor.nombre_carril = f"Carril {posicion}"
+            editor.confirmar()
+
+    def terminar_analisis(self) -> None:
+        self.ventana._gestor_ejecucion.esperar(self.ESPERA_HILO_SEG)
+        self.ventana.procesar_mensajes()
+
+    def test_cp09_ca03_muestra_los_tres_videos_anotados_con_su_conteo(self):
+        """HU-07 CA-01..CA-03: cada tarjeta muestra el cuadro anotado de su carril y el conteo vigente."""
+        self.trazar_zonas()
+        self.ventana.boton_analizar.invoke()
+        self.terminar_analisis()
+        for tarjeta in self.ventana.tarjetas.values():
+            self.assertTrue(tarjeta.cuadro_analisis.startswith(b"P6"))
+        self.assertEqual(self.ventana.tarjetas[2].valor_conteo("Autos"), "1")
+        self.assertEqual(self.ventana.tarjetas[2].valor_conteo("Demanda"), "2")
+        self.assertEqual(self.ventana.tarjetas[3].valor_conteo("Demanda"), "0")
+
+    def test_cp09_durante_el_analisis_no_hay_semaforo_ni_edicion(self):
+        """CLAUDE.md §6: el semáforo se oculta en el análisis y vuelve al terminar; no se cambian videos ni zonas."""
+        self.trazar_zonas()
+        self.ventana.boton_analizar.invoke()
+        tarjeta = self.ventana.tarjetas[1]
+        self.assertEqual(tarjeta.semaforo.winfo_manager(), "")
+        self.assertFalse(tarjeta.boton_elegir.habilitado or tarjeta.boton_zona.habilitado)
+        self.assertFalse(self.ventana.boton_analizar.habilitado or self.ventana.boton_iniciar.habilitado)
+        self.assertTrue(self.ventana.boton_cancelar_analisis.habilitado)
+        self.terminar_analisis()
+        self.assertEqual(tarjeta.semaforo.winfo_manager(), "grid")
+        self.assertTrue(tarjeta.boton_elegir.habilitado and self.ventana.boton_analizar.habilitado)
+        self.assertFalse(self.ventana.boton_cancelar_analisis.habilitado)
+        self.showinfo.assert_called_once()
+
+    def test_cp11_cancelar_informa_que_el_analisis_se_interrumpio(self):
+        """CU-02, regla 5: al cancelar se informa la interrupción y la interfaz vuelve a quedar operativa."""
+        liberar = threading.Event()
+        self.detector = DetectorFalso(lambda _lote: liberar.wait(self.ESPERA_HILO_SEG))
+        self.trazar_zonas()
+        self.ventana.boton_analizar.invoke()
+        self.ventana.cancelar_analisis()
+        liberar.set()
+        self.terminar_analisis()
+        self.showwarning.assert_called_once()
+        self.assertIn("interrumpió", self.showwarning.call_args.args[1])
+        self.assertTrue(self.ventana.boton_analizar.habilitado)
+
+    def test_cp02_sin_zonas_no_inicia_y_avisa(self):
+        """HU-02 CA-03: sin las zonas guardadas se informa el motivo y el análisis no arranca."""
+        self.ventana.boton_analizar.invoke()
+        self.mostrar_error.assert_called_once()
+        self.assertIsNone(self.ventana._gestor_ejecucion)
+        self.assertEqual(self.detector.lotes, 0)
 
 
 if __name__ == "__main__":

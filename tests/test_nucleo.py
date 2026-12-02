@@ -1,15 +1,38 @@
-"""Pruebas de nucleo.py: carga y validación de los tres videos (HU-01, RF-01) y generación y registro de los planes
-(HU-06, RF-12)."""
+"""Pruebas de nucleo.py: carga y validación de los tres videos (HU-01, RF-01), generación y registro de los planes
+(HU-06, RF-12) y análisis de los tres videos con su visualización (CU-02, HU-07)."""
 
 import tempfile
 import unittest
 from pathlib import Path
 
 from semaforo.decision import MotorDecision, agrupar_demanda
-from semaforo.modelos import Clase, ErrorConfiguracion, ErrorVideo, EstadoEjecucion, MetadatosVideo, TipoPlan, Zona
-from semaforo.nucleo import cargar_video, crear_gestor_zonas, generar_planes, validar_videos_carriles
+from semaforo.modelos import (
+    POSICIONES_CARRIL,
+    ActualizacionCarril,
+    CambioFase,
+    Clase,
+    CuadroCarril,
+    Deteccion,
+    ErrorConfiguracion,
+    ErrorVideo,
+    EstadoEjecucion,
+    MetadatosVideo,
+    Parametros,
+    ProgresoEjecucion,
+    ResultadoAnalisis,
+    TipoPlan,
+    Zona,
+)
+from semaforo.nucleo import (
+    CarrilAnalisis,
+    GestorEjecucion,
+    cargar_video,
+    crear_gestor_zonas,
+    generar_planes,
+    validar_videos_carriles,
+)
 from semaforo.persistencia import RepositorioSQLite
-from tests.fabrica_videos import CUADROS_PRUEBA, FPS_PRUEBA, crear_mp4
+from tests.fabrica_videos import ALTO_PRUEBA, ANCHO_PRUEBA, CUADROS_PRUEBA, FPS_PRUEBA, crear_mp4
 from tests.test_persistencia import PARAMETROS, VERSION_MODELO, preparar_carriles
 
 
@@ -133,6 +156,188 @@ class TestGenerarPlanes(unittest.TestCase):
         with self.assertRaises(ErrorConfiguracion):
             generar_planes(self.repo, self.id_ejecucion, PARAMETROS, DURACION_PLAN)
         self.assertEqual(self.repo.consultar_plan(self.id_ejecucion, TipoPlan.RECOMENDADO), guardado)
+
+
+ZONA_COMPLETA = ((0, 0), (ANCHO_PRUEBA - 1, 0), (ANCHO_PRUEBA - 1, ALTO_PRUEBA - 1), (0, ALTO_PRUEBA - 1))
+PARAMETROS_ANALISIS = Parametros(umbral_demanda=1, umbral_confianza=0.5, intervalo_seg=1, verde_min=1, verde_max=2,
+                                 amarillo=1)
+"""Intervalo de 1 s: los videos de prueba (20 cuadros a 10 fps) cierran [0, 1) en t = 1,0 y descartan [1, 2)."""
+TAMANOS_VISTA = {posicion: (ANCHO_PRUEBA, ALTO_PRUEBA) for posicion in POSICIONES_CARRIL}
+DETECCIONES = {
+    1: [Deteccion(Clase.AUTO, 0.9, 10, 5, 30, 30)],
+    2: [Deteccion(Clase.AUTO, 0.8, 5, 5, 20, 20), Deteccion(Clase.MOTO, 0.7, 30, 10, 40, 30)],
+    3: [],
+}
+"""Detecciones simuladas de cada cuadro (todas con el centro inferior dentro de la zona de su video)."""
+INTERVALOS_CERRADOS = 1
+
+
+class DetectorFalso:
+    """Reemplaza al modelo: devuelve DETECCIONES en cada lote y permite actuar en un lote dado."""
+
+    def __init__(self, al_detectar=None):
+        self.lotes = 0
+        self._al_detectar = al_detectar
+
+    def detectar(self, cuadros):
+        self.lotes += 1
+        if len(cuadros) != len(POSICIONES_CARRIL):
+            raise AssertionError("La detección debe recibir en lote un cuadro por carril.")
+        if self._al_detectar is not None:
+            self._al_detectar(self.lotes)
+        return [list(DETECCIONES[posicion]) for posicion in POSICIONES_CARRIL]
+
+
+class TestGestorEjecucion(unittest.TestCase):
+    """CU-02, HU-07 (diseno.md §2.1): análisis de los tres videos sin semáforo, con detector simulado."""
+
+    def setUp(self):
+        self._temporal = tempfile.TemporaryDirectory()
+        carpeta = Path(self._temporal.name)
+        self.ruta_base = carpeta / "semaforo.db"
+        repo = RepositorioSQLite(self.ruta_base)
+        self.carriles = {}
+        for posicion in POSICIONES_CARRIL:
+            datos = cargar_video(crear_mp4(carpeta / f"carril{posicion}.mp4")).metadatos
+            id_video = repo.registrar_video(datos)
+            repo.guardar_zona(id_video, Zona(f"Carril {posicion}", ZONA_COMPLETA))
+            self.carriles[posicion] = CarrilAnalisis(datos, id_video, repo.obtener_zona(id_video))
+        repo.cerrar()
+        self.mensajes = []
+        self.detector = DetectorFalso()
+
+    def tearDown(self):
+        self._temporal.cleanup()
+
+    def gestor(self, fabrica_detector=None) -> GestorEjecucion:
+        return GestorEjecucion(self.mensajes.append, self.ruta_base,
+                               fabrica_detector or (lambda _umbral: self.detector))
+
+    def analizar(self, gestor: GestorEjecucion | None = None) -> tuple[GestorEjecucion, EstadoEjecucion]:
+        gestor = gestor or self.gestor()
+        return gestor, gestor.analizar(self.carriles, PARAMETROS_ANALISIS, TAMANOS_VISTA)
+
+    def de_tipo(self, tipo):
+        return [m for m in self.mensajes if isinstance(m, tipo)]
+
+    def consultar(self, consulta):
+        repo = RepositorioSQLite(self.ruta_base)
+        try:
+            return consulta(repo)
+        finally:
+            repo.cerrar()
+
+    def test_cp09_ca03_cuadro_anotado_de_los_tres_carriles_en_cada_cuadro(self):
+        """HU-07 CA-01, CA-03 / RF-09: por cada cuadro se publica la imagen anotada de los tres carriles."""
+        self.analizar()
+        cuadros = self.de_tipo(CuadroCarril)
+        self.assertEqual(len(cuadros), CUADROS_PRUEBA * len(POSICIONES_CARRIL))
+        for n in range(CUADROS_PRUEBA):
+            lote = cuadros[n * 3:(n + 1) * 3]
+            self.assertEqual([c.posicion for c in lote], list(POSICIONES_CARRIL))
+            self.assertTrue(all(c.ppm.startswith(b"P6") for c in lote))
+        self.assertEqual(self.detector.lotes, CUADROS_PRUEBA)
+
+    def test_cp09_ca02_conteo_vigente_de_la_zona_de_cada_carril(self):
+        """HU-07 CA-02 / RF-06: cada carril publica la ocupación de su zona en el cuadro, por clase."""
+        self.analizar()
+        ultimos = {m.posicion: m for m in self.de_tipo(ActualizacionCarril)}
+        self.assertEqual(ultimos[1].conteo, {Clase.AUTO: 1, Clase.MOTO: 0, Clase.CAMION: 0})
+        self.assertEqual(ultimos[2].demanda, 2)
+        self.assertEqual(ultimos[3].demanda, 0)
+
+    def test_cp09_analisis_sin_semaforo_con_progreso_en_segundos_del_video(self):
+        """CLAUDE.md §6: durante el análisis no hay estados de semáforo; el avance va en s del video (n / fps)."""
+        self.analizar()
+        self.assertEqual(self.de_tipo(CambioFase), [])
+        progresos = self.de_tipo(ProgresoEjecucion)
+        self.assertAlmostEqual(progresos[-1].marca_tiempo, (CUADROS_PRUEBA - 1) / FPS_PRUEBA)
+        self.assertAlmostEqual(progresos[-1].duracion, CUADROS_PRUEBA / FPS_PRUEBA)
+        self.assertTrue(all(p.estado is EstadoEjecucion.EN_EJECUCION for p in progresos))
+
+    def test_cp11_guarda_el_conteo_de_cada_intervalo_cerrado(self):
+        """HU-08 CA-01 / RN-03: una fila por zona y clase al cierre; el intervalo incompleto se descarta."""
+        gestor, _ = self.analizar()
+        conteos = self.consultar(lambda repo: repo.consultar_conteos(gestor.id_ejecucion))
+        self.assertEqual(len(conteos), INTERVALOS_CERRADOS * len(POSICIONES_CARRIL) * len(Clase))
+        zona_1 = self.carriles[1].zona.id_zona
+        autos_1 = [c for c in conteos if c.id_zona == zona_1 and c.clase is Clase.AUTO]
+        self.assertEqual([(c.cantidad, c.intervalo_inicio, c.intervalo_fin) for c in autos_1], [(1, 0.0, 1.0)])
+
+    def test_cp12_al_terminar_genera_ambos_planes_y_finaliza(self):
+        """HU-06, RF-12: al terminar se generan los dos planes con la duración del tramo analizado."""
+        gestor, estado = self.analizar()
+        self.assertIs(estado, EstadoEjecucion.FINALIZADA)
+        self.assertIs(self.consultar(lambda repo: repo.estado_ejecucion(gestor.id_ejecucion)), estado)
+        for tipo in TipoPlan:
+            plan = self.consultar(lambda repo, tipo=tipo: repo.consultar_plan(gestor.id_ejecucion, tipo))
+            self.assertTrue(plan)
+            self.assertEqual(max(e.marca_tiempo + e.duracion for e in plan), int(CUADROS_PRUEBA / FPS_PRUEBA))
+        resultado = self.mensajes[-1]
+        self.assertIsInstance(resultado, ResultadoAnalisis)
+        self.assertEqual((resultado.id_ejecucion, resultado.estado), (gestor.id_ejecucion, estado))
+
+    def test_cp11_cancelar_aborta_conserva_conteos_y_no_genera_planes(self):
+        """CU-02, regla 5: cancelar deja la ejecución Abortada, con sus conteos y sin planes."""
+        gestor = self.gestor()
+        self.detector = DetectorFalso(lambda lote: gestor.cancelar() if lote == 15 else None)
+        _, estado = self.analizar(gestor)
+        self.assertIs(estado, EstadoEjecucion.ABORTADA)
+        self.assertEqual(self.detector.lotes, 15)
+        self.assertIs(self.consultar(lambda repo: repo.estado_ejecucion(gestor.id_ejecucion)), estado)
+        conteos = self.consultar(lambda repo: repo.consultar_conteos(gestor.id_ejecucion))
+        self.assertEqual(len(conteos), INTERVALOS_CERRADOS * len(POSICIONES_CARRIL) * len(Clase))
+        for tipo in TipoPlan:
+            plan = self.consultar(lambda repo, tipo=tipo: repo.consultar_plan(gestor.id_ejecucion, tipo))
+            self.assertEqual(plan, [])
+        self.assertIs(self.mensajes[-1].estado, EstadoEjecucion.ABORTADA)
+        self.assertIn("interrumpió", self.mensajes[-1].detalle)
+
+    def test_cp21_modelo_no_disponible_aborta_con_mensaje(self):
+        """RNF-05: si el modelo no carga, la ejecución queda Abortada y se informa el motivo sin cerrar el programa."""
+        def sin_modelo(_umbral):
+            raise ErrorConfiguracion("No se encontró el modelo en «modelos/best.pt».")
+
+        _, estado = self.analizar(self.gestor(sin_modelo))
+        self.assertIs(estado, EstadoEjecucion.ABORTADA)
+        self.assertIn("best.pt", self.mensajes[-1].detalle)
+        self.assertEqual(self.de_tipo(CuadroCarril), [])
+
+    def test_cp21_error_inesperado_en_el_bucle_aborta(self):
+        """RNF-05: un error de la GPU u OpenCV en medio del análisis no deja la ejecución EnEjecucion."""
+        def falla(lote):
+            if lote == 3:
+                raise RuntimeError("CUDA out of memory")
+
+        self.detector = DetectorFalso(falla)
+        gestor, estado = self.analizar()
+        self.assertIs(estado, EstadoEjecucion.ABORTADA)
+        self.assertIs(self.consultar(lambda repo: repo.estado_ejecucion(gestor.id_ejecucion)), estado)
+
+    def test_cp02_zona_sin_guardar_no_inicia_el_analisis(self):
+        """HU-02 CA-03: sin la zona guardada de un carril no se crea la ejecución ni se lanza el hilo."""
+        self.carriles[2] = CarrilAnalisis(self.carriles[2].metadatos, self.carriles[2].id_video, None)
+        gestor = self.gestor()
+        with self.assertRaisesRegex(ErrorConfiguracion, "carril 2"):
+            gestor.iniciar(self.carriles, PARAMETROS_ANALISIS, TAMANOS_VISTA)
+        self.assertFalse(gestor.en_curso)
+        self.assertIsNone(gestor.id_ejecucion)
+        self.assertEqual(self.mensajes, [])
+
+    def test_cp01_ca06_fps_distintos_no_inicia_el_analisis(self):
+        """HU-01 CA-06: con fps distintos entre carriles el análisis no arranca."""
+        distinto = MetadatosVideo(self.carriles[3].metadatos.ruta, 25.0, 50, ANCHO_PRUEBA, ALTO_PRUEBA)
+        self.carriles[3] = CarrilAnalisis(distinto, self.carriles[3].id_video, self.carriles[3].zona)
+        with self.assertRaisesRegex(ErrorVideo, "fps"):
+            self.gestor().iniciar(self.carriles, PARAMETROS_ANALISIS, TAMANOS_VISTA)
+
+    def test_cp09_iniciar_analiza_en_un_hilo_aparte(self):
+        """CLAUDE.md §6: el análisis corre en un hilo aparte y avisa al terminar."""
+        gestor = self.gestor()
+        gestor.iniciar(self.carriles, PARAMETROS_ANALISIS, TAMANOS_VISTA)
+        gestor.esperar(60)
+        self.assertFalse(gestor.en_curso)
+        self.assertIs(self.mensajes[-1].estado, EstadoEjecucion.FINALIZADA)
 
 
 if __name__ == "__main__":

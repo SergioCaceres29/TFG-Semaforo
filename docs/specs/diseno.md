@@ -9,8 +9,10 @@ InterfazPrincipal: seleccionar_archivo(posicion), trazar_zonas(posicion), config
                    cancelar_analisis(), elegir_plan(tipo_plan), reproducir(), pausar(), detener(), cambiar_velocidad(factor),
                    mostrar_estados(estados), mostrar_comparacion(metricas)
 GestorEjecucion  (-id_ejecucion: int): analizar(videos, parametros), cancelar(), generar_planes()
-                   (generar_planes ya existe como función de nucleo.py, RF-12: generar_planes(repositorio, id_ejecucion,
-                   parametros, duracion) -> {TipoPlan: list[EventoFase]}; GestorEjecucion la usará en la integración)
+                   (implementado en HU-07: GestorEjecucion(publicar, ruta_base, fabrica_detector);
+                   iniciar(carriles, parametros, tamanos) valida y lanza analizar(...) en un hilo aparte; cancelar(),
+                   esperar(); al terminar llama a la función generar_planes(repositorio, id_ejecucion, parametros,
+                   duracion) de RF-12. Publica CuadroCarril, ActualizacionCarril, ProgresoEjecucion y ResultadoAnalisis)
 GestorDemostracion: cargar_plan(id_ejecucion, tipo_plan), reproducir(), pausar(), detener(), cambiar_velocidad(factor)
 LectorVideo      : abrir(ruta) -> bool, leer_cuadro() -> (cuadro, marca_tiempo), ir_a_cuadro(n), obtener_metadatos(), cerrar()
 Detector         (-umbral_confianza: float): cargar_modelo(pesos), detectar(cuadros) -> list[list[Deteccion]], filtrar_por_clase()
@@ -22,6 +24,7 @@ MotorDecision    (parametros: Parametros): generar_plan_recomendado(demanda, dur
 ControladorSemaforo (parametros, carril_inicial=1): solicitar_transicion(carril) -> bool, avanzar(), verificar_tiempos(),
                    obtener_estados(), tiempos_rojo(); atributos t_sim, t_video[p], cambios: list[CambioEstado]
 Visualizador     : dibujar_detecciones(), dibujar_zonas(), dibujar_conteos(), dibujar_estado_semaforico()
+                   (HU-07: componer_analisis(cuadro, detecciones, zona, conteo, ancho_max, alto_max) -> bytes PPM)
 RepositorioSQLite: insertar_ejecucion(), actualizar_estado_ejecucion(), insertar_conteo(),
                    insertar_evento_fase(id_ejecucion, eventos) (ambos planes en una transacción), consultar_conteos(),
                    consultar_plan(id_ejecucion, tipo_plan) -> list[EventoFase], zonas_por_posicion(id_ejecucion), exportar_csv()
