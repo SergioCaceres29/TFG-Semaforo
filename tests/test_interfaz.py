@@ -1,7 +1,7 @@
 """Pruebas de la interfaz del operador.
 
-Las de presentación y demostración no abren ventana. Las de HU-01 crean la ventana
-oculta (se saltan si no hay entorno gráfico) y cargan mp4 sintéticos.
+Las de presentación no abren ventana. Las demás crean la ventana oculta (se saltan si no hay entorno gráfico) y
+cargan mp4 sintéticos; el análisis usa un detector simulado y una base en un archivo temporal.
 """
 
 import tempfile
@@ -12,33 +12,20 @@ from pathlib import Path
 from unittest import mock
 
 from semaforo.interfaz import (
+    FILA_TOTAL,
     LUZ_APAGADA,
     LUZ_ENCENDIDA,
     EstadoReproduccion,
     InterfazPrincipal,
-    SimuladorDemostracion,
     color_luz,
     formatear_tiempo,
     rectangulo_video,
 )
-from semaforo.nucleo import PARAMETROS_INICIALES, GestorEjecucion, crear_gestor_zonas
-from semaforo.modelos import (
-    POSICIONES_CARRIL,
-    CambioFase,
-    EstadoEjecucion,
-    EstadoSemaforo,
-    ProgresoEjecucion,
-)
+from semaforo.nucleo import PARAMETROS_INICIALES, GestorEjecucion, comparar_planes, crear_gestor_zonas
+from semaforo.modelos import POSICIONES_CARRIL, EstadoEjecucion, EstadoSemaforo, TipoPlan
+from semaforo.persistencia import RepositorioSQLite
 from tests.fabrica_videos import CUADROS_PRUEBA, FPS_PRUEBA, crear_corrupto, crear_mp4
 from tests.test_nucleo import ZONA_COMPLETA, DetectorFalso
-
-
-def recorrer_demostracion(duracion: float) -> list:
-    simulador = SimuladorDemostracion(duracion=duracion)
-    mensajes = []
-    while not simulador.terminado:
-        mensajes.extend(simulador.avanzar())
-    return mensajes
 
 
 class TestPresentacion(unittest.TestCase):
@@ -59,32 +46,6 @@ class TestPresentacion(unittest.TestCase):
     def test_video_vertical_usa_su_propia_relacion(self):
         """Un video 1080×1920 ocupa un rectángulo 9:16, así la zona coincide con la imagen."""
         self.assertEqual(rectangulo_video(400, 320, 1080 / 1920), (110, 0, 290, 320))
-
-
-class TestSimuladorDemostracion(unittest.TestCase):
-    def test_nunca_hay_dos_carriles_en_verde(self):
-        """La demostración no debe contradecir RN-06 aunque no sea el motor real."""
-        for mensaje in recorrer_demostracion(120):
-            if isinstance(mensaje, CambioFase):
-                verdes = [p for p, e in mensaje.estados.items() if e is EstadoSemaforo.VERDE]
-                self.assertLessEqual(len(verdes), 1)
-
-    def test_verde_pasa_por_amarillo_antes_de_rojo(self):
-        """La demostración no debe contradecir RN-06: verde → amarillo → rojo."""
-        anteriores = None
-        for mensaje in recorrer_demostracion(120):
-            if not isinstance(mensaje, CambioFase):
-                continue
-            if anteriores is not None:
-                for posicion, estado in mensaje.estados.items():
-                    if anteriores[posicion] is EstadoSemaforo.VERDE:
-                        self.assertNotEqual(estado, EstadoSemaforo.ROJO)
-            anteriores = mensaje.estados
-
-    def test_termina_finalizada_en_la_duracion_indicada(self):
-        progresos = [m for m in recorrer_demostracion(30) if isinstance(m, ProgresoEjecucion)]
-        self.assertEqual(progresos[-1].marca_tiempo, 30)
-        self.assertIs(progresos[-1].estado, EstadoEjecucion.FINALIZADA)
 
 
 class VentanaOculta(unittest.TestCase):
@@ -177,36 +138,24 @@ class TestCargaVideos(VentanaOculta):
         self.assertIsNotNone(self.ventana.tarjetas[1].video)
 
     def test_cp01_ca05_iniciar_se_habilita_solo_con_los_tres_videos(self):
-        """HU-01 CA-05: la ejecución no se habilita hasta tener un video en cada carril."""
+        """HU-01 CA-05: la ejecución (el análisis) no se habilita hasta tener un video en cada carril."""
         for posicion in POSICIONES_CARRIL:
-            self.assertFalse(self.ventana.boton_iniciar.habilitado)
+            self.assertFalse(self.ventana.boton_analizar.habilitado)
             self.cargar(posicion, crear_mp4(self.carpeta / f"carril{posicion}.mp4"))
-        self.assertTrue(self.ventana.boton_iniciar.habilitado)
+        self.assertTrue(self.ventana.boton_analizar.habilitado)
 
     def test_cp01_ca06_fps_distintos_muestra_error_y_no_habilita(self):
         """HU-01 CA-06: con fps distintos se informa el error y no se habilita Iniciar."""
         for posicion, fps in zip(POSICIONES_CARRIL, (10.0, 10.0, 15.0)):
             self.cargar(posicion, crear_mp4(self.carpeta / f"carril{posicion}.mp4", fps=fps))
         self.mostrar_error.assert_called_once()
-        self.assertFalse(self.ventana.boton_iniciar.habilitado)
+        self.assertFalse(self.ventana.boton_analizar.habilitado)
 
-    def test_cp16_pausar_y_detener_solo_cambian_la_reproduccion(self):
-        """HU-09 CA-03 / RF-16: pausar, reanudar y detener actúan sobre la reproducción.
-
-        Demostración provisional: verifica el estado de la interfaz; que la base no
-        cambie se prueba cuando exista GestorDemostracion (HU-09).
-        """
+    def test_cp16_ca04_sin_planes_no_hay_demostracion(self):
+        """HU-09 CA-04: la demostración necesita un plan generado; con solo los videos cargados no se habilita."""
         for posicion in POSICIONES_CARRIL:
             self.cargar(posicion, crear_mp4(self.carpeta / f"carril{posicion}.mp4"))
-        self.ventana.boton_iniciar.invoke()
-        self.assertIs(self.ventana.estado_reproduccion, EstadoReproduccion.REPRODUCIENDO)
-        self.ventana.alternar_pausa()
-        self.assertIs(self.ventana.estado_reproduccion, EstadoReproduccion.PAUSADA)
-        self.ventana.alternar_pausa()
-        self.assertIs(self.ventana.estado_reproduccion, EstadoReproduccion.REPRODUCIENDO)
-        self.ventana.detener_demo()
-        self.assertIs(self.ventana.estado_reproduccion, EstadoReproduccion.DETENIDA)
-        self.assertTrue(self.ventana.boton_iniciar.habilitado)
+        self.assertFalse(self.ventana.boton_iniciar.habilitado)
 
 
 class TestZonasVirtuales(VentanaOculta):
@@ -286,8 +235,8 @@ class TestZonasVirtuales(VentanaOculta):
         self.assertEqual(self.ventana.tarjetas[1].zona.nombre_carril, "Norte")
 
 
-class TestAnalisisVentana(VentanaOculta):
-    """CU-02, HU-07 desde la ventana: base en archivo temporal (el análisis usa su propia conexión) y detector
+class VentanaConVideos(VentanaOculta):
+    """Ventana con los tres videos cargados, base en archivo temporal (el análisis usa su propia conexión) y detector
     simulado (DetectorFalso de test_nucleo)."""
 
     ESPERA_HILO_SEG = 60
@@ -296,7 +245,8 @@ class TestAnalisisVentana(VentanaOculta):
         self.ruta_base = self.carpeta / "semaforo.db"
         self.detector = DetectorFalso()
         return InterfazPrincipal(crear_gestor_zonas(self.ruta_base),
-                                 lambda publicar: GestorEjecucion(publicar, self.ruta_base, lambda _u: self.detector))
+                                 lambda publicar: GestorEjecucion(publicar, self.ruta_base, lambda _u: self.detector),
+                                 self.ruta_base)
 
     def setUp(self):
         super().setUp()
@@ -318,6 +268,10 @@ class TestAnalisisVentana(VentanaOculta):
     def terminar_analisis(self) -> None:
         self.ventana._gestor_ejecucion.esperar(self.ESPERA_HILO_SEG)
         self.ventana.procesar_mensajes()
+
+
+class TestAnalisisVentana(VentanaConVideos):
+    """CU-02, HU-07 desde la ventana."""
 
     def test_cp09_ca03_muestra_los_tres_videos_anotados_con_su_conteo(self):
         """HU-07 CA-01..CA-03: cada tarjeta muestra el cuadro anotado de su carril y el conteo vigente."""
@@ -364,6 +318,84 @@ class TestAnalisisVentana(VentanaOculta):
         self.mostrar_error.assert_called_once()
         self.assertIsNone(self.ventana._gestor_ejecucion)
         self.assertEqual(self.detector.lotes, 0)
+
+
+class TestDemostracionVentana(VentanaConVideos):
+    """CU-06, HU-09 desde la ventana, sobre los planes que genera un análisis con el detector simulado."""
+
+    DURACION_PLAN = int(CUADROS_PRUEBA / FPS_PRUEBA)
+
+    def setUp(self):
+        super().setUp()
+        self.trazar_zonas()
+        self.ventana.boton_analizar.invoke()
+        self.terminar_analisis()
+        self.registros_antes = self.registros()
+
+    def registros(self):
+        repo = RepositorioSQLite(self.ruta_base)
+        try:
+            id_ejecucion = self.ventana.id_ejecucion
+            return (repo.consultar_conteos(id_ejecucion), repo.estado_ejecucion(id_ejecucion),
+                    [repo.consultar_plan(id_ejecucion, tipo) for tipo in TipoPlan])
+        finally:
+            repo.cerrar()
+
+    def reproducir_hasta_el_final(self) -> int:
+        tics = 0
+        while self.ventana.estado_reproduccion is EstadoReproduccion.REPRODUCIENDO:
+            self.ventana.avanzar_demostracion()
+            tics += 1
+        return tics
+
+    def test_cp27_ca05_comparacion_de_ambos_planes_al_terminar_el_analisis(self):
+        """HU-09 CA-05 / RF-17: el panel muestra las métricas de los dos planes, por carril y en total."""
+        metricas = comparar_planes(self.ventana.id_ejecucion, self.ruta_base)
+        for tipo in TipoPlan:
+            self.assertEqual(self.ventana.texto_comparacion(1, "verde", tipo),
+                             str(metricas[tipo].verde_sin_demanda[1]))
+            self.assertEqual(self.ventana.texto_comparacion(FILA_TOTAL, "espera", tipo),
+                             str(metricas[tipo].total_espera_acumulada))
+
+    def test_cp16_ca04_ca01_reproduce_el_plan_elegido_hasta_el_final(self):
+        """HU-09 CA-01, CA-04: se elige el plan antes de iniciar y se reproduce hasta su duración con semáforos."""
+        self.assertTrue(self.ventana.boton_iniciar.habilitado)
+        self.ventana.elegir_plan(TipoPlan.FIJO)
+        self.ventana.boton_iniciar.invoke()
+        self.assertIs(self.ventana.estado_reproduccion, EstadoReproduccion.REPRODUCIENDO)
+        self.assertEqual(self.ventana._opciones_plan[0].cget("state"), "disabled")  # no se cambia a mitad
+        tarjeta = self.ventana.tarjetas[1]
+        self.assertEqual(tarjeta.semaforo.winfo_manager(), "grid")
+        self.assertFalse(tarjeta.boton_zona.habilitado)
+        self.assertEqual(self.reproducir_hasta_el_final(), self.DURACION_PLAN * 1000 // 100)
+        self.assertIs(self.ventana.estado_reproduccion, EstadoReproduccion.TERMINADA)
+        self.assertTrue(tarjeta.boton_zona.habilitado and self.ventana.boton_iniciar.habilitado)
+
+    def test_cp16_ca03_pausar_detener_y_velocidad_no_modifican_los_registros(self):
+        """HU-09 CA-03: reproducir, pausar, reanudar, detener y ×2 solo cambian la reproducción, no la base."""
+        self.ventana.boton_iniciar.invoke()
+        self.ventana.avanzar_demostracion()
+        self.ventana.alternar_pausa()
+        self.assertIs(self.ventana.estado_reproduccion, EstadoReproduccion.PAUSADA)
+        self.ventana.alternar_pausa()
+        self.assertIs(self.ventana.estado_reproduccion, EstadoReproduccion.REPRODUCIENDO)
+        self.ventana.detener_demo()
+        self.assertIs(self.ventana.estado_reproduccion, EstadoReproduccion.DETENIDA)
+        self.ventana.alternar_velocidad()
+        self.assertEqual(self.ventana.boton_velocidad.cget("text"), "×2")
+        self.ventana.boton_iniciar.invoke()
+        self.assertEqual(self.reproducir_hasta_el_final(), self.DURACION_PLAN * 1000 // 200)  # el doble de rápido
+        self.assertEqual(self.registros(), self.registros_antes)
+        self.assertIs(self.registros()[1], EstadoEjecucion.FINALIZADA)
+
+    def test_cp16_ca02_cada_tarjeta_muestra_su_estado_del_plan(self):
+        """HU-09 CA-02: al iniciar, cada tarjeta muestra el estado de su carril según el plan (uno solo en verde)."""
+        self.ventana.elegir_plan(TipoPlan.RECOMENDADO)
+        self.ventana.boton_iniciar.invoke()
+        estados = {p: t._etiqueta_estado.cget("text") for p, t in self.ventana.tarjetas.items()}
+        self.assertEqual(list(estados.values()).count(EstadoSemaforo.VERDE.value), 1)
+        self.assertEqual(estados[1], EstadoSemaforo.VERDE.value)  # regla 3: el carril 1 arranca en verde
+        self.ventana.detener_demo()
 
 
 if __name__ == "__main__":

@@ -85,6 +85,13 @@ class TestComponerAnalisis(unittest.TestCase):
         self.assertEqual(tuple(imagen[150, 50]), COLOR_ZONA)  # borde izquierdo de la zona: x = 100 · 0,5
         self.assertEqual(tuple(imagen[100, 100]), COLOR_CLASE[Clase.AUTO])  # borde izquierdo del auto: x = 200 · 0,5
 
+    def test_cp16_demostracion_muestra_zona_y_conteo_sin_cajas(self):
+        """HU-09 CA-02 / RF-16: en la demostración se ven la zona y el conteo registrado, sin cajas de detección."""
+        cuadro = cuadro_negro()
+        demo = Visualizador.componer_demostracion(cuadro, ZONA, {Clase.AUTO: 2}, 320, 180)
+        self.assertEqual(demo, Visualizador.componer_analisis(cuadro, [], ZONA, {Clase.AUTO: 2}, 320, 180))
+        self.assertEqual(tuple(decodificar(demo)[150, 50]), COLOR_ZONA)
+
     def test_cp09_no_modifica_el_cuadro_original(self):
         """RF-09: se dibuja sobre una copia reducida; el cuadro leído del video queda intacto."""
         cuadro = cuadro_negro()

@@ -1,8 +1,9 @@
 """Núcleo (CU-02): único módulo que coordina a los demás.
 
 Cubre la carga y validación de los tres videos (HU-01), la definición y persistencia de sus zonas (HU-02), la
-configuración de parámetros (RF-10), el análisis de los tres videos con su visualización (CU-02, HU-07) y la
-generación y registro de los planes al terminar el análisis (HU-06, RF-12). La demostración llega con HU-09.
+configuración de parámetros (RF-10), el análisis de los tres videos con su visualización (CU-02, HU-07), la
+generación y registro de los planes al terminar el análisis (HU-06, RF-12) y la demostración de un plan con la
+comparación de ambos (CU-06, HU-09).
 """
 
 from __future__ import annotations
@@ -20,30 +21,35 @@ import numpy as np
 from semaforo.captura import LectorVideo
 from semaforo import configuracion
 from semaforo.configuracion import leer_parametros, validar_zona
-from semaforo.conteo import ContadorZonas
+from semaforo.conteo import ContadorZonas, ocupacion_vacia
 from semaforo.decision import MotorDecision, agrupar_demanda
 from semaforo.deteccion import RUTA_PESOS, Detector
 from semaforo.modelos import (
     NUM_CARRILES,
     POSICIONES_CARRIL,
     ActualizacionCarril,
+    CambioFase,
     Clase,
     CuadroCarril,
     Deteccion,
     ErrorConfiguracion,
     ErrorVideo,
     EstadoEjecucion,
+    EstadoSemaforo,
     EventoFase,
     MensajeInterfaz,
     MetadatosVideo,
+    MetricasPlan,
     Parametros,
     ProgresoEjecucion,
     RegistroConteo,
     ResultadoAnalisis,
     TipoPlan,
     Zona,
+    valor_en_instante,
 )
 from semaforo.persistencia import RepositorioSQLite
+from semaforo.validacion import ValidadorResultados
 from semaforo.visualizacion import Visualizador
 
 registro = logging.getLogger(__name__)
@@ -165,8 +171,8 @@ def generar_planes(repositorio: RepositorioSQLite, id_ejecucion: int, parametros
         raise ErrorConfiguracion("El análisis se interrumpió: no se generan planes.")
     if estado is not EstadoEjecucion.EN_EJECUCION:
         raise ErrorConfiguracion(f"Los planes se generan al terminar el análisis (estado actual: {estado.value}).")
-    posicion_por_zona = {zona: posicion for posicion, zona in repositorio.zonas_por_posicion(id_ejecucion).items()}
-    demanda = agrupar_demanda(repositorio.consultar_conteos(id_ejecucion), posicion_por_zona)
+    demanda = agrupar_demanda(repositorio.consultar_conteos(id_ejecucion),
+                              _posicion_por_zona(repositorio, id_ejecucion))
     motor = MotorDecision(parametros)
     planes = {TipoPlan.RECOMENDADO: motor.generar_plan_recomendado(demanda, duracion),
               TipoPlan.FIJO: motor.generar_plan_fijo(demanda, duracion)}
@@ -175,6 +181,185 @@ def generar_planes(repositorio: RepositorioSQLite, id_ejecucion: int, parametros
     registro.info("Ejecución %d: planes generados (%s) y ejecución finalizada", id_ejecucion,
                   ", ".join(f"{tipo.value} {len(eventos)} eventos" for tipo, eventos in planes.items()))
     return planes
+
+
+def _posicion_por_zona(repositorio: RepositorioSQLite, id_ejecucion: int) -> dict[int, int]:
+    """RN-09: posición del carril (1..3) de cada id_zona de la ejecución."""
+    return {zona: posicion for posicion, zona in repositorio.zonas_por_posicion(id_ejecucion).items()}
+
+
+def comparar_planes(id_ejecucion: int, ruta_base: Path | str = RUTA_BASE_DATOS) -> dict[TipoPlan, MetricasPlan]:
+    """HU-09 CA-05 / RF-17: métricas de los planes RECOMENDADO y FIJO sobre la demanda registrada (solo lectura)."""
+    repositorio = RepositorioSQLite(ruta_base)
+    try:
+        planes = {tipo: repositorio.consultar_plan(id_ejecucion, tipo) for tipo in TipoPlan}
+        if not all(planes.values()):
+            raise ErrorConfiguracion(f"La ejecución {id_ejecucion} no tiene sus dos planes generados.")
+        demanda = agrupar_demanda(repositorio.consultar_conteos(id_ejecucion),
+                                  _posicion_por_zona(repositorio, id_ejecucion))
+    finally:
+        repositorio.cerrar()
+    return ValidadorResultados.calcular_comparacion_planes(planes, demanda)
+
+
+VELOCIDADES_DEMOSTRACION = (1, 2)
+"""HU-09 CA-03: velocidad normal o doble."""
+EPSILON_CUADRO = 1e-9
+"""Tolerancia al pasar t_video a número de cuadro (sumas de pasos decimales del reloj)."""
+DECIMALES_T_SIM = 6
+"""t_sim se redondea en cada paso: diez pasos de 0,2 s suman 2,0 y no 1,9999… (no queda un tic de más)."""
+
+ConteoClases = dict[Clase, int]
+SerieConteo = tuple[tuple[float, ConteoClases], ...]
+"""Conteo de un carril por intervalo cerrado: (intervalo_fin en s del video, cantidad por clase)."""
+
+
+def _conteos_por_carril(conteos: Iterable[RegistroConteo], posicion_por_zona: Mapping[int, int]
+                        ) -> dict[int, SerieConteo]:
+    """RF-16: conteo registrado de cada carril por intervalo y clase, ordenado por fin del intervalo."""
+    por_carril: dict[int, dict[float, ConteoClases]] = {p: {} for p in POSICIONES_CARRIL}
+    for conteo in conteos:
+        intervalo = por_carril[posicion_por_zona[conteo.id_zona]].setdefault(conteo.intervalo_fin, ocupacion_vacia())
+        intervalo[conteo.clase] = conteo.cantidad
+    return {p: tuple(sorted(por_fin.items())) for p, por_fin in por_carril.items()}
+
+
+class GestorDemostracion:
+    """CU-06, HU-09 (diseno.md §2.3): reproduce un plan guardado sobre los tres videos, sin modelo y sin escribir.
+
+    La interfaz llama a `avanzar` con los segundos de reloj de cada tic: el reloj solo marca el ritmo, la lógica usa
+    `t_sim`. El video de cada carril avanza solo en verde o amarillo y en rojo repite su último cuadro (RN-11).
+    Pausar es no llamar a `avanzar`; detener es `cerrar` (los registros guardados no cambian).
+    """
+
+    def __init__(self, ruta_base: Path | str = RUTA_BASE_DATOS) -> None:
+        self._ruta_base = ruta_base
+        self._lectores: dict[int, LectorVideo] = {}
+        self._eventos: dict[int, list[EventoFase]] = {}
+        self._limites: list[int] = []
+        self._conteos: dict[int, SerieConteo] = {}
+        self._carriles: Mapping[int, CarrilAnalisis] = {}
+        self._tamanos: Mapping[int, TamanoVista] = {}
+        self._cuadros: dict[int, np.ndarray] = {}
+        self._n_cuadro: dict[int, int] = {}
+        self._ultimo_conteo: dict[int, ConteoClases] = {}
+        self._ultimos_estados: dict[int, EstadoSemaforo] = {}
+        self.velocidad = VELOCIDADES_DEMOSTRACION[0]
+        self.t_sim = 0.0
+        self.duracion = 0
+
+    @property
+    def terminado(self) -> bool:
+        """HU-06 CA-05: el plan terminó al llegar a su duración."""
+        return self.t_sim >= self.duracion
+
+    def cargar_plan(self, id_ejecucion: int, tipo_plan: TipoPlan, carriles: Mapping[int, CarrilAnalisis],
+                    tamanos: Mapping[int, TamanoVista]) -> list[MensajeInterfaz]:
+        """HU-09 CA-04: prepara el plan elegido desde t_sim = 0 y devuelve lo que se muestra al inicio."""
+        repositorio = RepositorioSQLite(self._ruta_base)
+        try:
+            eventos = repositorio.consultar_plan(id_ejecucion, tipo_plan)
+            if not eventos:
+                raise ErrorConfiguracion(f"La ejecución {id_ejecucion} no tiene plan {tipo_plan.value}.")
+            conteos = _conteos_por_carril(repositorio.consultar_conteos(id_ejecucion),
+                                          _posicion_por_zona(repositorio, id_ejecucion))
+        finally:
+            repositorio.cerrar()
+        self.cerrar()
+        self._eventos = {p: sorted((e for e in eventos if e.posicion == p), key=lambda e: e.marca_tiempo)
+                         for p in POSICIONES_CARRIL}
+        self._limites = sorted({e.marca_tiempo for e in eventos})
+        self.duracion = max(e.marca_tiempo + e.duracion for e in eventos)
+        self._conteos, self._carriles, self._tamanos = conteos, carriles, tamanos
+        for posicion in POSICIONES_CARRIL:
+            self._lectores[posicion] = LectorVideo()
+            self._lectores[posicion].abrir(carriles[posicion].metadatos.ruta)
+            self._n_cuadro[posicion] = -1
+        self.t_sim = 0.0
+        registro.info("Demostración del plan %s de la ejecución %d (%d s)", tipo_plan.value, id_ejecucion,
+                      self.duracion)
+        return [*self._cambios_de_fase(-1.0, 0.0), *self._mensajes_carriles()]
+
+    def cambiar_velocidad(self, factor: int) -> None:
+        """HU-09 CA-03: velocidad normal (×1) o doble (×2); cambia el ritmo, no la lógica."""
+        if factor not in VELOCIDADES_DEMOSTRACION:
+            raise ErrorConfiguracion(f"Velocidad no admitida: ×{factor}.")
+        self.velocidad = factor
+
+    def avanzar(self, segundos_reloj: float) -> list[MensajeInterfaz]:
+        """RF-16: avanza t_sim (segundos de reloj × velocidad, sin pasar la duración) y devuelve lo que cambió."""
+        anterior = self.t_sim
+        siguiente = round(self.t_sim + segundos_reloj * self.velocidad, DECIMALES_T_SIM)
+        self.t_sim = min(siguiente, self.duracion)
+        return [*self._cambios_de_fase(anterior, self.t_sim), *self._mensajes_carriles()]
+
+    def estados_en(self, t: float) -> dict[int, EstadoSemaforo]:
+        """RF-08: estado de cada carril en t (al final del plan, el de su último evento)."""
+        estados = {}
+        for posicion, eventos in self._eventos.items():
+            vigentes = [e for e in eventos if e.marca_tiempo <= t]
+            estados[posicion] = (vigentes or eventos)[-1].estado
+        return estados
+
+    def t_video(self, posicion: int) -> float:
+        """RN-11: segundos del video del carril = tiempo en verde o amarillo dentro de [0, t_sim]."""
+        return sum(max(0.0, min(self.t_sim, e.marca_tiempo + e.duracion) - e.marca_tiempo)
+                   for e in self._eventos[posicion] if e.estado is not EstadoSemaforo.ROJO)
+
+    def cuadro_actual(self, posicion: int) -> int:
+        """RN-11: número del cuadro que se muestra del video del carril."""
+        return self._n_cuadro[posicion]
+
+    def cerrar(self) -> None:
+        """HU-09 CA-03 (detener): libera los videos; la ejecución y sus registros no cambian."""
+        for lector in self._lectores.values():
+            lector.cerrar()
+        self._lectores.clear()
+        self._cuadros.clear()
+        self._ultimo_conteo.clear()
+        self._ultimos_estados = {}
+
+    def _cambios_de_fase(self, desde: float, hasta: float) -> list[MensajeInterfaz]:
+        """HU-09 CA-02: un CambioFase por cada instante del plan en (desde, hasta], con su marca de tiempo exacta."""
+        mensajes: list[MensajeInterfaz] = []
+        for instante in (t for t in self._limites if desde < t <= hasta):
+            estados = self.estados_en(instante)
+            if estados != self._ultimos_estados:
+                mensajes.append(CambioFase(float(instante), estados))
+                self._ultimos_estados = estados
+        return mensajes
+
+    def _mensajes_carriles(self) -> list[MensajeInterfaz]:
+        """RF-16: cuadro y conteo registrado de los carriles que cambiaron, y el avance del plan."""
+        mensajes: list[MensajeInterfaz] = []
+        for posicion in POSICIONES_CARRIL:
+            t_video = self.t_video(posicion)
+            conteo = valor_en_instante(self._conteos[posicion], t_video, ocupacion_vacia())
+            conteo_nuevo = conteo != self._ultimo_conteo.get(posicion)
+            if self._leer_hasta(posicion, t_video) or conteo_nuevo:
+                ancho, alto = self._tamanos[posicion]
+                ppm = Visualizador.componer_demostracion(self._cuadros[posicion], self._carriles[posicion].zona,
+                                                         conteo, max(1, ancho), max(1, alto))
+                mensajes.append(CuadroCarril(posicion, ppm))
+            if conteo_nuevo:
+                self._ultimo_conteo[posicion] = conteo
+                mensajes.append(ActualizacionCarril(posicion, conteo))
+        estado = EstadoEjecucion.FINALIZADA if self.terminado else EstadoEjecucion.EN_EJECUCION
+        mensajes.append(ProgresoEjecucion(self.t_sim, self.duracion, estado))
+        return mensajes
+
+    def _leer_hasta(self, posicion: int, t_video: float) -> bool:
+        """RN-11: lee hasta el cuadro de t_video; en rojo t_video no cambia y queda el último cuadro."""
+        objetivo = int(t_video * self._carriles[posicion].metadatos.fps + EPSILON_CUADRO)
+        leyo = False
+        while self._n_cuadro[posicion] < objetivo:
+            leido = self._lectores[posicion].leer_cuadro()
+            if leido is None:  # el plan nunca pasa del video más corto; por si el contenedor informa de más
+                break
+            self._cuadros[posicion] = leido[0]
+            self._n_cuadro[posicion] += 1
+            leyo = True
+        return leyo
 
 
 VERSION_MODELO = RUTA_PESOS.name

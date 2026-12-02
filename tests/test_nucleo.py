@@ -4,6 +4,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from semaforo.decision import MotorDecision, agrupar_demanda
 from semaforo.modelos import (
@@ -16,6 +17,8 @@ from semaforo.modelos import (
     ErrorConfiguracion,
     ErrorVideo,
     EstadoEjecucion,
+    EstadoSemaforo,
+    EventoFase,
     MetadatosVideo,
     Parametros,
     ProgresoEjecucion,
@@ -25,8 +28,10 @@ from semaforo.modelos import (
 )
 from semaforo.nucleo import (
     CarrilAnalisis,
+    GestorDemostracion,
     GestorEjecucion,
     cargar_video,
+    comparar_planes,
     crear_gestor_zonas,
     generar_planes,
     validar_videos_carriles,
@@ -331,6 +336,15 @@ class TestGestorEjecucion(unittest.TestCase):
         with self.assertRaisesRegex(ErrorVideo, "fps"):
             self.gestor().iniciar(self.carriles, PARAMETROS_ANALISIS, TAMANOS_VISTA)
 
+    def test_cp27_comparacion_de_los_planes_generados(self):
+        """HU-09 CA-05 / RF-17: tras el análisis se comparan ambos planes, de igual duración, con la demanda grabada."""
+        gestor, _ = self.analizar()
+        metricas = comparar_planes(gestor.id_ejecucion, self.ruta_base)
+        self.assertEqual(set(metricas), set(TipoPlan))
+        self.assertEqual({m.duracion for m in metricas.values()}, {int(CUADROS_PRUEBA / FPS_PRUEBA)})
+        for m in metricas.values():
+            self.assertEqual(set(m.verde_sin_demanda), set(POSICIONES_CARRIL))
+
     def test_cp09_iniciar_analiza_en_un_hilo_aparte(self):
         """CLAUDE.md §6: el análisis corre en un hilo aparte y avisa al terminar."""
         gestor = self.gestor()
@@ -338,6 +352,153 @@ class TestGestorEjecucion(unittest.TestCase):
         gestor.esperar(60)
         self.assertFalse(gestor.en_curso)
         self.assertIs(self.mensajes[-1].estado, EstadoEjecucion.FINALIZADA)
+
+
+FPS_DEMO = 10.0
+CUADROS_DEMO = 60
+"""Videos de 6 s para la demostración."""
+V, A, R = EstadoSemaforo.VERDE, EstadoSemaforo.AMARILLO, EstadoSemaforo.ROJO
+FASES_DEMO = {
+    TipoPlan.RECOMENDADO: {1: [(V, 2), (A, 1), (R, 3)], 2: [(R, 3), (V, 2), (A, 1)], 3: [(R, 6)]},
+    TipoPlan.FIJO: {1: [(R, 6)], 2: [(R, 6)], 3: [(V, 5), (A, 1)]},
+}
+"""Planes conocidos de 6 s de simulación: (estado, duración) de cada carril."""
+CONTEOS_DEMO = {
+    1: [{Clase.AUTO: 2}, {Clase.AUTO: 1, Clase.MOTO: 1}, {}],
+    2: [{Clase.CAMION: 1}, {}, {}],
+    3: [{}, {}, {}],
+}
+"""Conteo registrado de cada carril en los intervalos [0, 2), [2, 4) y [4, 6) (s del video)."""
+
+
+class TestGestorDemostracion(unittest.TestCase):
+    """CU-06, HU-09 (CP-16, diseno.md §2.3): reproducción de un plan guardado, sin modelo y sin escribir en la base."""
+
+    def setUp(self):
+        self._temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporal.cleanup)  # se ejecuta después de cerrar los videos (orden inverso)
+        carpeta = Path(self._temporal.name)
+        self.ruta_base = carpeta / "semaforo.db"
+        repo = RepositorioSQLite(self.ruta_base)
+        self.carriles, videos, zonas = {}, {}, {}
+        for posicion in POSICIONES_CARRIL:
+            ruta = crear_mp4(carpeta / f"carril{posicion}.mp4", fps=FPS_DEMO, cuadros=CUADROS_DEMO)
+            datos = cargar_video(ruta).metadatos
+            videos[posicion] = repo.registrar_video(datos)
+            zonas[posicion] = repo.guardar_zona(videos[posicion], Zona(f"Carril {posicion}", ZONA_COMPLETA))
+            self.carriles[posicion] = CarrilAnalisis(datos, videos[posicion], repo.obtener_zona(videos[posicion]))
+        self.id_ejecucion = repo.insertar_ejecucion(PARAMETROS_ANALISIS, videos, "best.pt")
+        for posicion, intervalos in CONTEOS_DEMO.items():
+            for n, conteo in enumerate(intervalos):
+                repo.insertar_conteo(self.id_ejecucion, zonas[posicion], conteo, 2.0 * n, 2.0 * (n + 1))
+        repo.insertar_evento_fase(self.id_ejecucion, [
+            EventoFase(tipo, posicion, estado, inicio, duracion, 0)
+            for tipo, fases in FASES_DEMO.items() for posicion, secuencia in fases.items()
+            for estado, duracion, inicio in _con_inicio(secuencia)])
+        repo.actualizar_estado_ejecucion(self.id_ejecucion, EstadoEjecucion.FINALIZADA)
+        repo.cerrar()
+        self.registros_antes = self.registros()
+        self.gestor = GestorDemostracion(self.ruta_base)
+        self.addCleanup(self.gestor.cerrar)
+
+    def registros(self):
+        repo = RepositorioSQLite(self.ruta_base)
+        try:
+            return (repo.consultar_conteos(self.id_ejecucion), repo.estado_ejecucion(self.id_ejecucion),
+                    [repo.consultar_plan(self.id_ejecucion, tipo) for tipo in TipoPlan])
+        finally:
+            repo.cerrar()
+
+    def cargar(self, tipo=TipoPlan.RECOMENDADO):
+        return self.gestor.cargar_plan(self.id_ejecucion, tipo, self.carriles, TAMANOS_VISTA)
+
+    def test_cp16_ca04_se_elige_el_plan_antes_de_iniciar(self):
+        """HU-09 CA-04: la demostración reproduce el plan elegido, RECOMENDADO o FIJO."""
+        inicio = [m for m in self.cargar(TipoPlan.FIJO) if isinstance(m, CambioFase)]
+        self.assertEqual(inicio[0].estados, {1: R, 2: R, 3: V})
+        self.assertEqual(self.gestor.duracion, 6)
+        inicio = [m for m in self.cargar(TipoPlan.RECOMENDADO) if isinstance(m, CambioFase)]
+        self.assertEqual(inicio[0].estados, {1: V, 2: R, 3: R})
+
+    def test_cp16_ca01_video_avanza_en_verde_y_amarillo_y_se_congela_en_rojo(self):
+        """HU-09 CA-01 / RN-11: cada video avanza solo en verde o amarillo; en rojo repite su último cuadro."""
+        self.cargar()
+        self.assertEqual({p: self.gestor.cuadro_actual(p) for p in POSICIONES_CARRIL}, {1: 0, 2: 0, 3: 0})
+        mensajes = self.gestor.avanzar(2.5)  # carril 1: verde 2 s + amarillo 0,5 s; carriles 2 y 3 en rojo
+        self.assertEqual(self.gestor.cuadro_actual(1), int(2.5 * FPS_DEMO))
+        self.assertEqual((self.gestor.cuadro_actual(2), self.gestor.cuadro_actual(3)), (0, 0))
+        self.assertEqual({m.posicion for m in mensajes if isinstance(m, CuadroCarril)}, {1})
+        self.gestor.avanzar(2.5)  # t_sim = 5: carril 1 congelado desde t = 3; carril 2 en verde desde t = 3
+        self.assertEqual(self.gestor.t_video(1), 3.0)
+        self.assertEqual(self.gestor.cuadro_actual(1), int(3 * FPS_DEMO))
+        self.assertEqual(self.gestor.cuadro_actual(2), int(2 * FPS_DEMO))
+        self.assertEqual(self.gestor.cuadro_actual(3), 0)
+
+    def test_cp16_ca02_refleja_cada_cambio_de_fase_en_su_instante(self):
+        """HU-09 CA-02: cada cambio de fase se publica en el t_sim en que ocurre."""
+        self.cargar()
+        cambios = []
+        for _ in range(60):
+            cambios += [m for m in self.gestor.avanzar(0.1) if isinstance(m, CambioFase)]
+        self.assertEqual([(round(c.marca_tiempo, 6), c.estados) for c in cambios],
+                         [(2.0, {1: A, 2: R, 3: R}), (3.0, {1: R, 2: V, 3: R}), (5.0, {1: R, 2: A, 3: R})])
+
+    def test_cp16_ca02_conteo_registrado_en_el_instante_del_video(self):
+        """HU-09 CA-02 / RN-11: cada carril muestra el conteo registrado del último intervalo cerrado en su t_video."""
+        inicio = {m.posicion: m.conteo for m in self.cargar() if isinstance(m, ActualizacionCarril)}
+        self.assertEqual(inicio[1], {Clase.AUTO: 0, Clase.MOTO: 0, Clase.CAMION: 0})
+        conteos = {m.posicion: m.conteo for m in self.gestor.avanzar(2.0) if isinstance(m, ActualizacionCarril)}
+        self.assertEqual(conteos, {1: {Clase.AUTO: 2, Clase.MOTO: 0, Clase.CAMION: 0}})  # carril 2 sigue congelado
+
+    def test_cp16_pasos_decimales_terminan_justo_en_la_duracion(self):
+        """RF-16: con pasos de reloj decimales (0,1 s a ×2) el plan termina en su duración, sin un tic de más."""
+        self.cargar()
+        self.gestor.cambiar_velocidad(2)
+        tics = 0
+        while not self.gestor.terminado:
+            self.gestor.avanzar(0.1)
+            tics += 1
+        self.assertEqual(tics, int(self.gestor.duracion / 0.2))
+
+    def test_cp16_ca03_velocidad_doble_y_terminado(self):
+        """HU-09 CA-03: a ×2 el plan avanza el doble por segundo de reloj; termina en la duración del plan."""
+        self.cargar()
+        self.gestor.cambiar_velocidad(2)
+        self.gestor.avanzar(1.0)
+        self.assertEqual(self.gestor.t_sim, 2.0)
+        progreso = [m for m in self.gestor.avanzar(10.0) if isinstance(m, ProgresoEjecucion)][-1]
+        self.assertEqual((self.gestor.t_sim, progreso.marca_tiempo), (6, 6))
+        self.assertTrue(self.gestor.terminado)
+        self.assertIs(progreso.estado, EstadoEjecucion.FINALIZADA)
+        with self.assertRaises(ErrorConfiguracion):
+            self.gestor.cambiar_velocidad(3)
+
+    def test_cp16_ca03_reproducir_pausar_y_detener_no_modifican_los_registros(self):
+        """HU-09 CA-03 / RNF-09: la demostración solo lee; conteos, planes y estado de la ejecución quedan iguales."""
+        self.cargar()
+        self.gestor.avanzar(1.5)
+        self.gestor.cerrar()  # detener
+        self.cargar(TipoPlan.FIJO)
+        self.gestor.avanzar(10.0)
+        self.assertEqual(self.registros(), self.registros_antes)
+
+    def test_cp16_no_usa_el_modelo(self):
+        """CLAUDE.md §2: la demostración no crea ni usa el Detector."""
+        with mock.patch("semaforo.nucleo.Detector", side_effect=AssertionError("la demostración usó el modelo")):
+            self.cargar()
+            self.gestor.avanzar(6.0)
+
+    def test_cp16_ejecucion_sin_plan_avisa(self):
+        """RNF-05: si la ejecución no tiene el plan pedido se informa con un mensaje controlado."""
+        with self.assertRaisesRegex(ErrorConfiguracion, "plan"):
+            self.gestor.cargar_plan(self.id_ejecucion + 1, TipoPlan.FIJO, self.carriles, TAMANOS_VISTA)
+
+
+def _con_inicio(secuencia):
+    inicio = 0
+    for estado, duracion in secuencia:
+        yield estado, duracion, inicio
+        inicio += duracion
 
 
 if __name__ == "__main__":
