@@ -184,4 +184,21 @@ class ProgresoEjecucion:
     estado: EstadoEjecucion
 
 
-MensajeInterfaz = CambioFase | ActualizacionCarril | ProgresoEjecucion
+@dataclass(frozen=True)
+class CuadroCarril:
+    """RF-09 (HU-07 CA-03): cuadro anotado del video de un carril, en PPM listo para `tk.PhotoImage`."""
+
+    posicion: int
+    ppm: bytes
+
+
+@dataclass(frozen=True)
+class ResultadoAnalisis:
+    """CU-02: fin del análisis; Finalizada (planes generados) o Abortada (cancelado o error), con el motivo."""
+
+    id_ejecucion: int | None
+    estado: EstadoEjecucion
+    detalle: str
+
+
+MensajeInterfaz = CambioFase | ActualizacionCarril | ProgresoEjecucion | CuadroCarril | ResultadoAnalisis

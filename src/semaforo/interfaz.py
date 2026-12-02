@@ -1,15 +1,15 @@
 """Interfaz del operador (tkinter): barra lateral de módulos y panel de los 3 carriles.
 
-Esqueleto visual (adelanto del Sprint 0). Mientras no exista `GestorDemostracion`
-(HU-09), la demostración se alimenta con `SimuladorDemostracion`. Ambos publican los
-mismos mensajes de `modelos.py` en `InterfazPrincipal.cola`, así que conectar los
-planes reales no requiere cambiar la interfaz. El semáforo solo tiene sentido en la
-demostración: durante el análisis no hay plan (CLAUDE.md §6).
+El análisis (CU-02, HU-07) corre en un hilo aparte (`GestorEjecucion`) y publica sus mensajes en
+`InterfazPrincipal.cola`; la interfaz los lee con `after()` y solo muestra lo que recibe. Mientras no exista
+`GestorDemostracion` (HU-09), la demostración se alimenta con `SimuladorDemostracion`, que publica los mismos
+mensajes. El semáforo solo tiene sentido en la demostración: durante el análisis no hay plan (CLAUDE.md §6).
 """
 
 from __future__ import annotations
 
 import ctypes
+import gc
 import logging
 import queue
 import random
@@ -26,6 +26,7 @@ from semaforo.modelos import (
     ActualizacionCarril,
     CambioFase,
     Clase,
+    CuadroCarril,
     ErrorConfiguracion,
     ErrorVideo,
     EstadoEjecucion,
@@ -33,12 +34,16 @@ from semaforo.modelos import (
     MensajeInterfaz,
     ProgresoEjecucion,
     Parametros,
+    ResultadoAnalisis,
     Zona,
 )
 from semaforo.nucleo import (
     ETIQUETAS_PARAMETROS,
     PARAMETROS_INICIALES,
+    CarrilAnalisis,
+    GestorEjecucion,
     GestorZonas,
+    Publicar,
     VideoCargado,
     cargar_video,
     configurar_parametros,
@@ -107,6 +112,8 @@ ANCHO_BARRA_LATERAL = 230
 TAMANO_VENTANA = "1500x860"
 TAMANO_MINIMO = (1200, 720)
 PERIODO_COLA_MS = 50
+ESPERA_CIERRE_SEG = 5.0
+"""Segundos que se espera al hilo del análisis al cerrar la ventana (antes de abandonarlo)."""
 
 # --- Editor de zonas (HU-02) -----------------------------------------------------
 FRACCION_PANTALLA_EDITOR = 0.75
@@ -453,6 +460,7 @@ class TarjetaCarril(tk.Frame):
         self._al_cambiar_video = al_cambiar_video
         self._nombres_otros_carriles = nombres_otros_carriles
         self._imagen: tk.PhotoImage | None = None
+        self._cuadro_analisis: bytes | None = None
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
         self._crear_encabezado()
@@ -513,7 +521,8 @@ class TarjetaCarril(tk.Frame):
     def _crear_acciones(self) -> None:
         fila = tk.Frame(self, bg=COLOR_TARJETA)
         fila.grid(row=4, column=0, sticky="ew", pady=(12, 0))
-        BotonPlano(fila, "Elegir mp4", self._abrir_dialogo).pack(side="left")
+        self.boton_elegir = BotonPlano(fila, "Elegir mp4", self._abrir_dialogo)
+        self.boton_elegir.pack(side="left")
         self.boton_cargar = BotonPlano(fila, "Cargar", self.cargar_video, primario=True)
         self.boton_cargar.habilitar(False)
         self.boton_cargar.pack(side="left", padx=(8, 0))
@@ -536,6 +545,15 @@ class TarjetaCarril(tk.Frame):
     @property
     def texto_metadatos(self) -> str:
         return self._etiqueta_metadatos.cget("text")
+
+    @property
+    def cuadro_analisis(self) -> bytes | None:
+        """HU-07: último cuadro anotado del análisis (PPM), o None si se muestra el primer cuadro."""
+        return self._cuadro_analisis
+
+    def valor_conteo(self, nombre: str) -> str:
+        """Texto de la celda de conteo «Autos», «Motos», «Camiones» o «Demanda»."""
+        return self._valores[nombre].cget("text")
 
     def _abrir_dialogo(self) -> None:
         seleccion = filedialog.askopenfilename(
@@ -611,6 +629,7 @@ class TarjetaCarril(tk.Frame):
         self._mostrar_zona()
 
     def _mostrar_zona(self) -> None:
+        self._cuadro_analisis = None
         nombre = f" · {self.zona.nombre_carril}" if self.zona else ""
         self._etiqueta_titulo.configure(text=f"Carril {self.posicion}{nombre}")
         self.boton_zona.configure(text="Editar zona" if self.zona else "Trazar zona")
@@ -618,12 +637,30 @@ class TarjetaCarril(tk.Frame):
         self.boton_eliminar_zona.habilitar(self.zona is not None)
         self._dibujar_video()
 
+    def _rectangulo(self) -> tuple[int, int, int, int]:
+        """Rectángulo del lienzo que ocupa el video, con la relación real del video cargado."""
+        relacion = (self.video.metadatos.ancho / self.video.metadatos.alto
+                    if self.video is not None else RELACION_VIDEO)
+        return rectangulo_video(self._lienzo_video.winfo_width(), self._lienzo_video.winfo_height(), relacion)
+
+    def tamano_video(self) -> tuple[int, int]:
+        """RF-09: ancho × alto disponibles para el cuadro anotado del análisis."""
+        x1, y1, x2, y2 = self._rectangulo()
+        return x2 - x1, y2 - y1
+
+    def mostrar_cuadro(self, ppm: bytes) -> None:
+        """HU-07 CA-01..CA-03: muestra el cuadro anotado (cajas, zona y conteo) que llega del análisis."""
+        self._cuadro_analisis = ppm
+        self._dibujar_video()
+
     def _dibujar_video(self) -> None:
         lienzo = self._lienzo_video
         lienzo.delete("all")
-        relacion = (self.video.metadatos.ancho / self.video.metadatos.alto
-                    if self.video is not None else RELACION_VIDEO)
-        x1, y1, x2, y2 = rectangulo_video(lienzo.winfo_width(), lienzo.winfo_height(), relacion)
+        x1, y1, x2, y2 = self._rectangulo()
+        if self.video is not None and self._cuadro_analisis is not None:
+            self._imagen = tk.PhotoImage(master=self, data=self._cuadro_analisis, format="ppm")
+            lienzo.create_image((x1 + x2) / 2, (y1 + y2) / 2, image=self._imagen)
+            return
         if self.video is not None and x2 - x1 > 1 and y2 - y1 > 1:
             ppm = vista_previa(self.video.primer_cuadro, x2 - x1, y2 - y1)
             self._imagen = tk.PhotoImage(master=self, data=ppm, format="ppm")
@@ -651,6 +688,20 @@ class TarjetaCarril(tk.Frame):
         self._etiqueta_estado.configure(text=estado.value, fg=color)
         self.configure(highlightbackground=color if estado is EstadoSemaforo.VERDE else COLOR_TARJETA)
 
+    def modo_analisis(self, activo: bool) -> None:
+        """HU-07: durante el análisis no hay semáforo (CLAUDE.md §6) ni se cambian videos o zonas."""
+        if activo:
+            self.semaforo.grid_remove()
+            self._etiqueta_estado.configure(text="ANÁLISIS", fg=COLOR_ACENTO)
+            self.configure(highlightbackground=COLOR_TARJETA)
+        else:
+            self.semaforo.grid()
+            self.mostrar_estado(EstadoSemaforo.ROJO)
+        self.boton_elegir.habilitar(not activo)
+        self.boton_cargar.habilitar(not activo and self.ruta_video is not None)
+        self.boton_zona.habilitar(not activo and self.video is not None)
+        self.boton_eliminar_zona.habilitar(not activo and self.zona is not None)
+
     def mostrar_conteo(self, actualizacion: ActualizacionCarril) -> None:
         """RF-09 (HU-07 CA-02), HU-09 CA-02: conteo vigente por clase y demanda total del carril."""
         for clase, nombre in ETIQUETA_CLASE.items():
@@ -661,9 +712,12 @@ class TarjetaCarril(tk.Frame):
 class InterfazPrincipal(tk.Tk):
     """Ventana principal del operador (CU-01, CU-02, CU-03, CU-06)."""
 
-    def __init__(self, gestor_zonas: GestorZonas | None = None) -> None:
+    def __init__(self, gestor_zonas: GestorZonas | None = None,
+                 fabrica_ejecucion: Callable[[Publicar], GestorEjecucion] = GestorEjecucion) -> None:
         super().__init__()
         self._gestor_zonas = gestor_zonas or crear_gestor_zonas()
+        self._fabrica_ejecucion = fabrica_ejecucion
+        self._gestor_ejecucion: GestorEjecucion | None = None
         self.title("Semáforo inteligente · Cambyreta")
         self.geometry(TAMANO_VENTANA)
         self.minsize(*TAMANO_MINIMO)
@@ -762,6 +816,10 @@ class InterfazPrincipal(tk.Tk):
 
     def _crear_barra_control(self, padre: tk.Frame) -> tk.Frame:
         barra = tk.Frame(padre, bg=COLOR_TARJETA, padx=16, pady=12)
+        self.boton_analizar = BotonPlano(barra, "◉  Iniciar análisis", self.iniciar_analisis, primario=True)
+        self.boton_analizar.pack(side="left")
+        self.boton_cancelar_analisis = BotonPlano(barra, "✕  Cancelar análisis", self.cancelar_analisis)
+        self.boton_cancelar_analisis.pack(side="left", padx=(8, 24))
         self.boton_iniciar = BotonPlano(barra, "▶  Iniciar demostración", self._iniciar_demo,
                                         primario=True)
         self.boton_iniciar.pack(side="left")
@@ -863,13 +921,25 @@ class InterfazPrincipal(tk.Tk):
 
     # --- Recepción de mensajes del núcleo ---------------------------------------
     def _procesar_cola(self) -> None:
-        """Vacía la cola en el hilo de tkinter (nunca se tocan widgets desde otro hilo)."""
+        self.procesar_mensajes()
+        self.after(PERIODO_COLA_MS, self._procesar_cola)
+
+    def procesar_mensajes(self) -> None:
+        """Vacía la cola en el hilo de tkinter (nunca se tocan widgets desde otro hilo).
+
+        De los cuadros acumulados de un carril solo se dibuja el último: si el análisis va más rápido que la
+        pantalla, se saltan imágenes pero nunca conteos ni avisos.
+        """
+        mensajes: list[MensajeInterfaz] = []
         try:
             while True:
-                self._aplicar_mensaje(self.cola.get_nowait())
+                mensajes.append(self.cola.get_nowait())
         except queue.Empty:
             pass
-        self.after(PERIODO_COLA_MS, self._procesar_cola)
+        ultimo_cuadro = {m.posicion: i for i, m in enumerate(mensajes) if isinstance(m, CuadroCarril)}
+        for i, mensaje in enumerate(mensajes):
+            if not isinstance(mensaje, CuadroCarril) or ultimo_cuadro[mensaje.posicion] == i:
+                self._aplicar_mensaje(mensaje)
 
     def _aplicar_mensaje(self, mensaje: MensajeInterfaz) -> None:
         match mensaje:
@@ -877,8 +947,12 @@ class InterfazPrincipal(tk.Tk):
                 self.mostrar_estados(estados)
             case ActualizacionCarril():
                 self.tarjetas[mensaje.posicion].mostrar_conteo(mensaje)
+            case CuadroCarril():
+                self.tarjetas[mensaje.posicion].mostrar_cuadro(mensaje.ppm)
             case ProgresoEjecucion():
                 self._mostrar_progreso(mensaje)
+            case ResultadoAnalisis():
+                self._terminar_analisis(mensaje)
 
     def mostrar_estados(self, estados: dict[int, EstadoSemaforo]) -> None:
         """HU-09 CA-02: punto de conexión con el plan; muestra el estado de cada carril."""
@@ -905,14 +979,21 @@ class InterfazPrincipal(tk.Tk):
     def _actualizar_botones(self, estado: EstadoReproduccion) -> None:
         self._estado_reproduccion = estado
         activa = estado in REPRODUCCION_ACTIVA
-        self.boton_iniciar.habilitar(not activa and self._duracion_comun is not None)
+        analizando = self._gestor_ejecucion is not None
+        listo = not activa and not analizando and self._duracion_comun is not None
+        self.boton_analizar.habilitar(listo)
+        self.boton_cancelar_analisis.habilitar(analizando)
+        self.boton_iniciar.habilitar(listo)
         self._boton_pausar.habilitar(activa)
         self._boton_pausar.configure(
             text="▶  Reanudar" if estado is EstadoReproduccion.PAUSADA else "⏸  Pausar")
         self._boton_detener.habilitar(activa)
 
     def destroy(self) -> None:
-        """Cierra la base de datos junto con la ventana."""
+        """Cierra la base de datos junto con la ventana; un análisis en curso se cancela (queda Abortado)."""
+        if self._gestor_ejecucion is not None:
+            self._gestor_ejecucion.cancelar()
+            self._gestor_ejecucion.esperar(ESPERA_CIERRE_SEG)
         self._gestor_zonas.cerrar()
         super().destroy()
 
@@ -935,6 +1016,48 @@ class InterfazPrincipal(tk.Tk):
         duracion = self._duracion_comun or 0
         self._etiqueta_tiempo.configure(text=f"00:00 / {formatear_tiempo(duracion)}")
         self._actualizar_botones(self._estado_reproduccion)
+
+    # --- Análisis (CU-02, HU-07) ---------------------------------------------------
+    def iniciar_analisis(self) -> None:
+        """CU-02, HU-07: analiza los tres videos en un hilo aparte y muestra sus cuadros anotados (sin semáforo)."""
+        carriles = {p: CarrilAnalisis(t.video.metadatos, t.id_video, t.zona)
+                    for p, t in self.tarjetas.items() if t.video is not None}
+        if len(carriles) < NUM_CARRILES:
+            return
+        gestor = self._fabrica_ejecucion(self.cola.put)
+        gc.collect()  # libera aquí las imágenes de ventanas cerradas: tkinter falla si se liberan desde otro hilo
+        try:
+            gestor.iniciar(carriles, self._parametros, {p: t.tamano_video() for p, t in self.tarjetas.items()})
+        except (ErrorVideo, ErrorConfiguracion) as error:
+            registro.warning("%s", error)
+            messagebox.showerror("No se puede iniciar el análisis", str(error))
+            return
+        self._gestor_ejecucion = gestor
+        self._mostrar_analisis(True)
+
+    def cancelar_analisis(self) -> None:
+        """CU-02: pide cancelar; al confirmarse llega el resultado Abortada (los conteos guardados se conservan)."""
+        if self._gestor_ejecucion is not None:
+            self._gestor_ejecucion.cancelar()
+            self.boton_cancelar_analisis.habilitar(False)
+
+    def _mostrar_analisis(self, en_curso: bool) -> None:
+        for tarjeta in self.tarjetas.values():
+            tarjeta.modo_analisis(en_curso)
+        if en_curso:
+            self._etiqueta_ejecucion.configure(text="●  Analizando", fg=COLOR_ACENTO)
+            self._actualizar_botones(self._estado_reproduccion)
+        else:
+            self._mostrar_reproduccion(self._estado_reproduccion)
+
+    def _terminar_analisis(self, resultado: ResultadoAnalisis) -> None:
+        """CU-02: Finalizada (planes generados) o Abortada (se informa que el análisis se interrumpió)."""
+        self._gestor_ejecucion = None
+        self._mostrar_analisis(False)
+        if resultado.estado is EstadoEjecucion.FINALIZADA:
+            messagebox.showinfo(f"Ejecución {resultado.id_ejecucion}", resultado.detalle)
+        else:
+            messagebox.showwarning(f"Ejecución {resultado.id_ejecucion}: análisis interrumpido", resultado.detalle)
 
     # --- Demostración (RF-16) -------------------------------------------------
     def _iniciar_demo(self) -> None:

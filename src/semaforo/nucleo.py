@@ -1,33 +1,45 @@
 """Núcleo (CU-02): único módulo que coordina a los demás.
 
-Por ahora cubre la carga y validación de los tres videos (HU-01), la definición y
-persistencia de sus zonas (HU-02), la configuración de parámetros (RF-10) y la generación y registro de los planes al
-terminar el análisis (HU-06, RF-12). `GestorEjecucion` y el bucle de cuadros se agregan en la integración (Sprint 4).
+Cubre la carga y validación de los tres videos (HU-01), la definición y persistencia de sus zonas (HU-02), la
+configuración de parámetros (RF-10), el análisis de los tres videos con su visualización (CU-02, HU-07) y la
+generación y registro de los planes al terminar el análisis (HU-06, RF-12). La demostración llega con HU-09.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Iterable, Mapping
+import threading
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Protocol
 
 import numpy as np
 
 from semaforo.captura import LectorVideo
 from semaforo import configuracion
 from semaforo.configuracion import leer_parametros, validar_zona
+from semaforo.conteo import ContadorZonas
 from semaforo.decision import MotorDecision, agrupar_demanda
+from semaforo.deteccion import RUTA_PESOS, Detector
 from semaforo.modelos import (
     NUM_CARRILES,
     POSICIONES_CARRIL,
+    ActualizacionCarril,
+    Clase,
+    CuadroCarril,
+    Deteccion,
     ErrorConfiguracion,
     ErrorVideo,
     EstadoEjecucion,
     EventoFase,
+    MensajeInterfaz,
     MetadatosVideo,
     Parametros,
+    ProgresoEjecucion,
+    RegistroConteo,
+    ResultadoAnalisis,
     TipoPlan,
     Zona,
 )
@@ -163,3 +175,174 @@ def generar_planes(repositorio: RepositorioSQLite, id_ejecucion: int, parametros
     registro.info("Ejecución %d: planes generados (%s) y ejecución finalizada", id_ejecucion,
                   ", ".join(f"{tipo.value} {len(eventos)} eventos" for tipo, eventos in planes.items()))
     return planes
+
+
+VERSION_MODELO = RUTA_PESOS.name
+"""RF-13: versión del modelo que se guarda con cada ejecución (nombre del archivo de pesos)."""
+
+TamanoVista = tuple[int, int]
+"""Ancho × alto en píxeles del área de la tarjeta donde se muestra el video de un carril."""
+Publicar = Callable[[MensajeInterfaz], None]
+
+
+class DetectorLote(Protocol):
+    """RF-04: lo que el análisis necesita del detector (las pruebas lo reemplazan por uno simulado)."""
+
+    def detectar(self, cuadros: Sequence[np.ndarray]) -> list[list[Deteccion]]: ...
+
+
+def crear_detector(umbral_confianza: float) -> DetectorLote:
+    """RF-04: carga `best.pt` con el umbral de confianza de la ejecución (ErrorConfiguracion si no está)."""
+    detector = Detector(umbral_confianza)
+    detector.cargar_modelo()
+    return detector
+
+
+@dataclass(frozen=True)
+class CarrilAnalisis:
+    """CU-02: video de un carril listo para analizar: metadatos, id en la base y zona guardada (o None)."""
+
+    metadatos: MetadatosVideo
+    id_video: int
+    zona: Zona | None
+
+
+def validar_carriles_analisis(carriles: Mapping[int, CarrilAnalisis]) -> float:
+    """HU-01 CA-05, CA-06 y HU-02 CA-03: tres videos de iguales fps, cada uno con su zona guardada.
+
+    Devuelve la duración a analizar (la del video más corto).
+    """
+    duracion = validar_videos_carriles({p: c.metadatos for p, c in carriles.items()})
+    sin_zona = [str(p) for p in POSICIONES_CARRIL if carriles[p].zona is None or carriles[p].zona.id_zona is None]
+    if sin_zona:
+        raise ErrorConfiguracion(f"Falta guardar la zona virtual del carril {', '.join(sin_zona)}.")
+    return duracion
+
+
+class GestorEjecucion:
+    """CU-02, HU-07 (diseno.md §2.1): analiza los tres videos sin semáforo y al terminar genera los planes.
+
+    Cada cuadro se detecta en lote, se cuenta contra la zona de su carril, se guarda al cierre del intervalo y se
+    publica anotado (cajas, zona y conteo). `publicar` debe ser seguro entre hilos (la interfaz usa `queue.Queue.put`).
+    El análisis abre su propia conexión a la base porque SQLite no comparte conexiones entre hilos.
+    """
+
+    def __init__(self, publicar: Publicar, ruta_base: Path | str = RUTA_BASE_DATOS,
+                 fabrica_detector: Callable[[float], DetectorLote] = crear_detector) -> None:
+        self._publicar = publicar
+        self._ruta_base = ruta_base
+        self._fabrica_detector = fabrica_detector
+        self._cancelado = threading.Event()
+        self._hilo: threading.Thread | None = None
+        self.id_ejecucion: int | None = None
+
+    @property
+    def en_curso(self) -> bool:
+        """CU-02: True mientras el hilo del análisis sigue trabajando."""
+        return self._hilo is not None and self._hilo.is_alive()
+
+    def iniciar(self, carriles: Mapping[int, CarrilAnalisis], parametros: Parametros,
+                tamanos: Mapping[int, TamanoVista]) -> None:
+        """CU-02: valida en el hilo que llama (errores inmediatos) y analiza en un hilo aparte."""
+        if self.en_curso:
+            raise ErrorConfiguracion("Ya hay un análisis en curso.")
+        validar_carriles_analisis(carriles)
+        self._cancelado.clear()
+        self._hilo = threading.Thread(target=self.analizar, args=(carriles, parametros, tamanos),
+                                      name="analisis", daemon=True)
+        self._hilo.start()
+
+    def cancelar(self) -> None:
+        """CU-02: pide terminar el análisis; la ejecución pasa a Abortada y conserva los conteos guardados."""
+        self._cancelado.set()
+
+    def esperar(self, tiempo_max: float | None = None) -> None:
+        """Espera a que termine el hilo del análisis (o hasta `tiempo_max` segundos)."""
+        if self._hilo is not None:
+            self._hilo.join(tiempo_max)
+
+    def analizar(self, carriles: Mapping[int, CarrilAnalisis], parametros: Parametros,
+                 tamanos: Mapping[int, TamanoVista]) -> EstadoEjecucion:
+        """CU-02 (diseno.md §2.1): Creada → EnEjecucion → Finalizada (con planes) | Abortada."""
+        duracion = validar_carriles_analisis(carriles)
+        repositorio = RepositorioSQLite(self._ruta_base)
+        try:
+            self.id_ejecucion = repositorio.insertar_ejecucion(
+                parametros, {p: c.id_video for p, c in carriles.items()}, VERSION_MODELO)
+            repositorio.actualizar_estado_ejecucion(self.id_ejecucion, EstadoEjecucion.EN_EJECUCION)
+            return self._analizar_y_generar(repositorio, carriles, parametros, tamanos, duracion)
+        finally:
+            repositorio.cerrar()
+
+    def _analizar_y_generar(self, repositorio: RepositorioSQLite, carriles: Mapping[int, CarrilAnalisis],
+                            parametros: Parametros, tamanos: Mapping[int, TamanoVista], duracion: float
+                            ) -> EstadoEjecucion:
+        try:
+            procesados = self._recorrer(repositorio, carriles, parametros, tamanos, duracion)
+            if self._cancelado.is_set():
+                return self._abortar(repositorio, "El análisis se interrumpió por pedido del operador; "
+                                                  "los conteos guardados se conservan.")
+            duracion_plan = int(procesados / carriles[POSICIONES_CARRIL[0]].metadatos.fps)
+            generar_planes(repositorio, self.id_ejecucion, parametros, duracion_plan)
+        except (ErrorVideo, ErrorConfiguracion) as error:
+            return self._abortar(repositorio, f"El análisis se interrumpió: {error}")
+        except Exception as error:  # RNF-05: GPU u OpenCV pueden fallar con cualquier excepción; se informa y sigue
+            registro.exception("Error inesperado en el análisis de la ejecución %d", self.id_ejecucion)
+            return self._abortar(repositorio, f"El análisis se interrumpió por un error inesperado: {error}")
+        self._publicar(ResultadoAnalisis(self.id_ejecucion, EstadoEjecucion.FINALIZADA,
+                                         f"Análisis terminado ({duracion_plan} s): se generaron los planes "
+                                         "RECOMENDADO y FIJO."))
+        return EstadoEjecucion.FINALIZADA
+
+    def _recorrer(self, repositorio: RepositorioSQLite, carriles: Mapping[int, CarrilAnalisis],
+                  parametros: Parametros, tamanos: Mapping[int, TamanoVista], duracion: float) -> int:
+        """Bucle de cuadros sincronizado (t = n / fps) hasta el final del video más corto; devuelve los procesados."""
+        detector = self._fabrica_detector(parametros.umbral_confianza)
+        contador = ContadorZonas({p: c.zona for p, c in carriles.items()}, parametros.intervalo_seg)
+        lectores = {p: LectorVideo() for p in POSICIONES_CARRIL}
+        try:
+            for posicion, lector in lectores.items():
+                lector.abrir(carriles[posicion].metadatos.ruta)
+            procesados = 0
+            while not self._cancelado.is_set():
+                leidos = [lectores[p].leer_cuadro() for p in POSICIONES_CARRIL]
+                if any(leido is None for leido in leidos):
+                    break
+                cuadros = [cuadro for cuadro, _ in leidos]
+                t = leidos[0][1]
+                detecciones = dict(zip(POSICIONES_CARRIL, detector.detectar(cuadros), strict=True))
+                self._guardar_conteos(repositorio, contador.acumular_por_intervalo(t, detecciones))
+                self._publicar_cuadros(cuadros, detecciones, contador, carriles, tamanos)
+                self._publicar(ProgresoEjecucion(t, duracion, EstadoEjecucion.EN_EJECUCION))
+                procesados += 1
+            return procesados
+        finally:
+            for lector in lectores.values():
+                lector.cerrar()
+
+    def _guardar_conteos(self, repositorio: RepositorioSQLite, registros: Iterable[RegistroConteo]) -> None:
+        """HU-08 CA-01: al cierre del intervalo, una inserción por zona con sus tres clases."""
+        por_zona: dict[tuple[int, float, float], dict[Clase, int]] = {}
+        for r in registros:
+            por_zona.setdefault((r.id_zona, r.intervalo_inicio, r.intervalo_fin), {})[r.clase] = r.cantidad
+        for (id_zona, inicio, fin), conteo in por_zona.items():
+            repositorio.insertar_conteo(self.id_ejecucion, id_zona, conteo, inicio, fin)
+
+    def _publicar_cuadros(self, cuadros: Sequence[np.ndarray], detecciones: Mapping[int, Sequence[Deteccion]],
+                          contador: ContadorZonas, carriles: Mapping[int, CarrilAnalisis],
+                          tamanos: Mapping[int, TamanoVista]) -> None:
+        """HU-07 CA-01..CA-03: cuadro anotado y conteo vigente de cada carril (sin semáforo)."""
+        ocupacion = contador.obtener_demanda_por_carril()
+        for posicion, cuadro in zip(POSICIONES_CARRIL, cuadros):
+            ancho, alto = tamanos[posicion]
+            ppm = Visualizador.componer_analisis(cuadro, detecciones[posicion], carriles[posicion].zona,
+                                                 ocupacion[posicion], max(1, ancho), max(1, alto))
+            self._publicar(CuadroCarril(posicion, ppm))
+            self._publicar(ActualizacionCarril(posicion, ocupacion[posicion]))
+
+    def _abortar(self, repositorio: RepositorioSQLite, detalle: str) -> EstadoEjecucion:
+        """Regla 5 (diseno.md §4.1): Abortada, sin planes; los conteos ya guardados se conservan."""
+        repositorio.actualizar_estado_ejecucion(self.id_ejecucion, EstadoEjecucion.ABORTADA)
+        registro.warning("Ejecución %d abortada: %s", self.id_ejecucion, detalle)
+        self._publicar(ResultadoAnalisis(self.id_ejecucion, EstadoEjecucion.ABORTADA, detalle))
+        return EstadoEjecucion.ABORTADA
