@@ -55,6 +55,15 @@ class Visualizador:
         return _a_ppm(imagen)
 
     @staticmethod
+    def componer_demostracion(cuadro: np.ndarray, zona: Zona, conteo: Mapping[Clase, int], ancho_max: int,
+                              alto_max: int) -> bytes:
+        """HU-09 CA-02 / RF-16: cuadro de la demostración con la zona y el conteo registrado, sin cajas (sin modelo).
+
+        El semáforo lo dibuja la tarjeta del carril en su propio Canvas.
+        """
+        return Visualizador.componer_analisis(cuadro, (), zona, conteo, ancho_max, alto_max)
+
+    @staticmethod
     def dibujar_detecciones(imagen: np.ndarray, detecciones: Sequence[Deteccion], escala: float = 1.0) -> None:
         """HU-07 CA-01 / RN-02: caja de cada vehículo con el color y el nombre de su clase."""
         for deteccion in detecciones:
