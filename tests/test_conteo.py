@@ -116,6 +116,18 @@ class TestConsolidacionPorIntervalo(unittest.TestCase):
         self.assertEqual(cuadros_de_cierre, [300, 600, 900])
         self.assertEqual(limites, [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)])
 
+    def test_cp19_anticipa_el_cuadro_de_cierre(self):
+        """RNF-03: antes de detectar se sabe si t cierra el intervalo, para no saltear nunca ese cuadro."""
+        fps = 29.97
+        anticipados, cuadros_de_cierre = [], []
+        for n, t in enumerate(tiempos(fps, 35)):
+            if self.contador.cierra_intervalo(t):
+                anticipados.append(n)
+            if self.contador.acumular_por_intervalo(t, {}):
+                cuadros_de_cierre.append(n)
+        self.assertEqual(anticipados, cuadros_de_cierre)
+        self.assertEqual(anticipados, [300, 600, 900])
+
 
 class TestPrecisionDelConteo(unittest.TestCase):
     @unittest.skip("Manual: requiere el conteo manual de referencia (QA) y RF-15; se mide al cierre")

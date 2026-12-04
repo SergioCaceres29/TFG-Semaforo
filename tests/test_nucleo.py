@@ -27,6 +27,7 @@ from semaforo.modelos import (
     Zona,
 )
 from semaforo.nucleo import (
+    DETECTAR_CADA_CUADROS,
     CarrilAnalisis,
     GestorDemostracion,
     GestorEjecucion,
@@ -193,6 +194,28 @@ class DetectorFalso:
         return [list(DETECCIONES[posicion]) for posicion in POSICIONES_CARRIL]
 
 
+CUADRO_DE_CIERRE = int(PARAMETROS_ANALISIS.intervalo_seg * FPS_PRUEBA)
+"""Primer cuadro con t ≥ 1 s: cierra el intervalo [0, 1)."""
+
+
+class DetectorPorCuadro:
+    """Detector simulado cuyo resultado depende del cuadro: en el cuadro n hay n % CICLO autos en cada zona.
+
+    Los videos de prueba tienen en el cuadro n el color liso n · 10 (fabrica_videos), así se recupera n.
+    """
+
+    CICLO = 4
+
+    def __init__(self):
+        self.cuadros = []
+
+    def detectar(self, cuadros):
+        n = round(float(cuadros[0].mean()) / 10)
+        self.cuadros.append(n)
+        autos = [Deteccion(Clase.AUTO, 0.9, 10, 5, 30, 30)] * (n % self.CICLO)
+        return [list(autos) for _ in cuadros]
+
+
 class TestGestorEjecucion(unittest.TestCase):
     """CU-02, HU-07 (diseno.md §2.1): análisis de los tres videos sin semáforo, con detector simulado."""
 
@@ -214,9 +237,11 @@ class TestGestorEjecucion(unittest.TestCase):
     def tearDown(self):
         self._temporal.cleanup()
 
-    def gestor(self, fabrica_detector=None) -> GestorEjecucion:
+    def gestor(self, fabrica_detector=None, detectar_cada: int = 1) -> GestorEjecucion:
+        """Por defecto detecta todos los cuadros, para contar lotes cuadro a cuadro; las pruebas de RNF-03 usan
+        DETECTAR_CADA_CUADROS."""
         return GestorEjecucion(self.mensajes.append, self.ruta_base,
-                               fabrica_detector or (lambda _umbral: self.detector))
+                               fabrica_detector or (lambda _umbral: self.detector), detectar_cada)
 
     def analizar(self, gestor: GestorEjecucion | None = None) -> tuple[GestorEjecucion, EstadoEjecucion]:
         gestor = gestor or self.gestor()
@@ -344,6 +369,32 @@ class TestGestorEjecucion(unittest.TestCase):
         self.assertEqual({m.duracion for m in metricas.values()}, {int(CUADROS_PRUEBA / FPS_PRUEBA)})
         for m in metricas.values():
             self.assertEqual(set(m.verde_sin_demanda), set(POSICIONES_CARRIL))
+
+    def test_cp19_detecta_cada_20_cuadros_y_siempre_en_el_de_cierre(self):
+        """RNF-03 (02/12/2026): se detecta 1 de cada DETECTAR_CADA_CUADROS cuadros y siempre el cuadro de cierre;
+        los cuadros sin detección se muestran igual, con las últimas detecciones."""
+        detector = DetectorPorCuadro()
+        self.analizar(self.gestor(lambda _umbral: detector, DETECTAR_CADA_CUADROS))
+        self.assertEqual(detector.cuadros, [0, CUADRO_DE_CIERRE])
+        self.assertEqual(len(self.de_tipo(CuadroCarril)), CUADROS_PRUEBA * len(POSICIONES_CARRIL))
+
+    def test_cp19_conteo_guardado_igual_que_detectando_todos_los_cuadros(self):
+        """RNF-03, RN-03: saltear cuadros no cambia lo registrado, porque el cuadro de cierre siempre se detecta."""
+        guardados = {}
+        for cada in (1, DETECTAR_CADA_CUADROS):
+            gestor, _ = self.analizar(self.gestor(lambda _umbral: DetectorPorCuadro(), cada))
+            conteos = self.consultar(lambda repo, id_=gestor.id_ejecucion: repo.consultar_conteos(id_))
+            guardados[cada] = [(c.id_zona, c.clase, c.cantidad, c.intervalo_inicio, c.intervalo_fin) for c in conteos]
+        self.assertEqual(guardados[DETECTAR_CADA_CUADROS], guardados[1])
+        autos_cierre = CUADRO_DE_CIERRE % DetectorPorCuadro.CICLO
+        self.assertIn((self.carriles[1].zona.id_zona, Clase.AUTO, autos_cierre, 0.0, 1.0), guardados[1])
+
+    def test_cp19_detectar_cada_por_defecto_y_validacion(self):
+        """RNF-03: por defecto se detecta cada 20 cuadros; un valor menor que 1 es un error de configuración."""
+        self.assertEqual(DETECTAR_CADA_CUADROS, 20)
+        self.assertEqual(GestorEjecucion(self.mensajes.append, self.ruta_base).detectar_cada, DETECTAR_CADA_CUADROS)
+        with self.assertRaises(ErrorConfiguracion):
+            GestorEjecucion(self.mensajes.append, self.ruta_base, detectar_cada=0)
 
     def test_cp09_iniciar_analiza_en_un_hilo_aparte(self):
         """CLAUDE.md §6: el análisis corre en un hilo aparte y avisa al terminar."""

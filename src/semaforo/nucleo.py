@@ -365,6 +365,13 @@ class GestorDemostracion:
 VERSION_MODELO = RUTA_PESOS.name
 """RF-13: versión del modelo que se guarda con cada ejecución (nombre del archivo de pesos)."""
 
+DETECTAR_CADA_CUADROS = 20
+"""RNF-03 (decidido 02/12/2026): se detecta 1 de cada 20 cuadros y siempre el cuadro de cierre del intervalo.
+
+Con los videos reales (GTX 1050 Ti, imgsz 1280) el análisis pasó de 37× a 1,68× la duración del video. Lo registrado
+no cambia, porque el cuadro de cierre siempre se detecta; entre detecciones se muestran las últimas cajas.
+"""
+
 TamanoVista = tuple[int, int]
 """Ancho × alto en píxeles del área de la tarjeta donde se muestra el video de un carril."""
 Publicar = Callable[[MensajeInterfaz], None]
@@ -407,13 +414,18 @@ def validar_carriles_analisis(carriles: Mapping[int, CarrilAnalisis]) -> float:
 class GestorEjecucion:
     """CU-02, HU-07 (diseno.md §2.1): analiza los tres videos sin semáforo y al terminar genera los planes.
 
-    Cada cuadro se detecta en lote, se cuenta contra la zona de su carril, se guarda al cierre del intervalo y se
-    publica anotado (cajas, zona y conteo). `publicar` debe ser seguro entre hilos (la interfaz usa `queue.Queue.put`).
-    El análisis abre su propia conexión a la base porque SQLite no comparte conexiones entre hilos.
+    Los tres cuadros se detectan en lote cada `detectar_cada` cuadros y siempre en el cuadro de cierre (RNF-03); cada
+    cuadro se cuenta contra la zona de su carril, se guarda al cierre del intervalo y se publica anotado (cajas, zona y
+    conteo). `publicar` debe ser seguro entre hilos (la interfaz usa `queue.Queue.put`). El análisis abre su propia
+    conexión a la base porque SQLite no comparte conexiones entre hilos.
     """
 
     def __init__(self, publicar: Publicar, ruta_base: Path | str = RUTA_BASE_DATOS,
-                 fabrica_detector: Callable[[float], DetectorLote] = crear_detector) -> None:
+                 fabrica_detector: Callable[[float], DetectorLote] = crear_detector,
+                 detectar_cada: int = DETECTAR_CADA_CUADROS) -> None:
+        if detectar_cada < 1:
+            raise ErrorConfiguracion(f"Hay que detectar al menos 1 de cada N cuadros (se pidió {detectar_cada}).")
+        self.detectar_cada = detectar_cada
         self._publicar = publicar
         self._ruta_base = ruta_base
         self._fabrica_detector = fabrica_detector
@@ -489,13 +501,15 @@ class GestorEjecucion:
             for posicion, lector in lectores.items():
                 lector.abrir(carriles[posicion].metadatos.ruta)
             procesados = 0
+            detecciones: dict[int, list[Deteccion]] = {}
             while not self._cancelado.is_set():
                 leidos = [lectores[p].leer_cuadro() for p in POSICIONES_CARRIL]
                 if any(leido is None for leido in leidos):
                     break
                 cuadros = [cuadro for cuadro, _ in leidos]
                 t = leidos[0][1]
-                detecciones = dict(zip(POSICIONES_CARRIL, detector.detectar(cuadros), strict=True))
+                if procesados % self.detectar_cada == 0 or contador.cierra_intervalo(t):  # RNF-03
+                    detecciones = dict(zip(POSICIONES_CARRIL, detector.detectar(cuadros), strict=True))
                 self._guardar_conteos(repositorio, contador.acumular_por_intervalo(t, detecciones))
                 self._publicar_cuadros(cuadros, detecciones, contador, carriles, tamanos)
                 self._publicar(ProgresoEjecucion(t, duracion, EstadoEjecucion.EN_EJECUCION))

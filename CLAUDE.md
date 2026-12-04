@@ -134,7 +134,7 @@ Reglas de dependencia (§4.1 del TFG):
 - **Interfaz: tkinter** (biblioteca estándar, sin Pillow ni otros paquetes). Barra lateral izquierda con acceso a todos los módulos; panel principal con 3 tarjetas, una por carril, con su video, conteo por clase y, **solo durante la demostración**, su semáforo dibujado en un `Canvas`; debajo, panel de comparación de los dos planes. Los cuadros se muestran en `tk.PhotoImage` a partir de bytes PPM generados con `cv2.imencode` en `visualizacion.py`. El análisis corre en un hilo aparte y se comunica con la interfaz mediante `queue.Queue` + `after()` (tkinter no es seguro entre hilos). Trazado de zonas sobre un `Canvas` de tkinter.
 - **Esquema con 3 videos** (aprobado 28/10/2026): `ejecucion` no tiene `id_video`; los tres videos van en `ejecucion_video(id_ejecucion, id_video, posicion 1..3)`. Ver `docs/specs/diseno.md` §5.
 - **Esquema, cambios del Word nov/2026**: `ejecucion.estado` sin `Pausada` (aplicado en HU-08). `evento_fase.tipo_plan` (RECOMENDADO/FIJO) y `evento_fase.marca_tiempo` en segundos de simulación (aplicado en RF-12, 27/11/2026).
-- **Rendimiento con 3 videos** (A CONFIRMAR al medir RNF-03): detección en lote de los 3 cuadros; si no alcanza, detectar cada *k* cuadros pero siempre en el cuadro de cierre del intervalo. RNF-03 mide solo el análisis.
+- **Rendimiento con 3 videos** (decidido 02/12/2026 al medir RNF-03): detección en lote de los 3 cuadros, 1 de cada 20 cuadros (`DETECTAR_CADA_CUADROS` en `nucleo.py`) y siempre en el cuadro de cierre del intervalo, así lo registrado no cambia; entre detecciones se muestran las últimas cajas. Con los videos reales bajó de 37 × a 1,68 × la duración. RNF-03 mide solo el análisis.
 
 ## 7. Estado y avance (actualizar al cerrar cada HU)
 

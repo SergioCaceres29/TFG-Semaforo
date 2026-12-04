@@ -51,13 +51,20 @@ class ContadorZonas:
         """
         self._ocupacion = {posicion: self._ocupacion_de(detecciones_por_carril.get(posicion, ()), zona)
                            for posicion, zona in self._zonas.items()}
+        if not self.cierra_intervalo(t):
+            return []
         inicio = float(self._indice_intervalo * self._intervalo_seg)
         fin = inicio + self._intervalo_seg
-        if t < fin:
-            return []
         self._indice_intervalo += 1
         return [RegistroConteo(zona.id_zona, clase, self._ocupacion[posicion][clase], inicio, fin)
                 for posicion, zona in self._zonas.items() for clase in Clase]
+
+    def cierra_intervalo(self, t: float) -> bool:
+        """RN-03, RNF-03: True si el cuadro en t es el de cierre del intervalo en curso (primer t ≥ fin).
+
+        Se consulta antes de detectar: ese cuadro es el que se registra y nunca se saltea.
+        """
+        return t >= (self._indice_intervalo + 1) * self._intervalo_seg
 
     def obtener_demanda_por_carril(self) -> dict[int, Ocupacion]:
         """RF-06, RF-09: ocupación del último cuadro procesado, por carril y clase."""
