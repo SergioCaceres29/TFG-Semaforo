@@ -36,6 +36,7 @@ from semaforo.modelos import (
     ProgresoEjecucion,
     Parametros,
     ResultadoAnalisis,
+    ResultadoValidacion,
     TipoPlan,
     Zona,
 )
@@ -60,6 +61,7 @@ from semaforo.nucleo import (
     exportar_conteos,
     listar_ejecuciones,
     nombre_exportacion,
+    validar_ejecucion,
     validar_videos_carriles,
     vista_previa,
 )
@@ -159,6 +161,13 @@ COLUMNAS_EVENTOS: Columnas = (
     ("plan", "Plan", 110), ("inicio", "Inicio (s de simulación)", 150), ("carril", "Carril", 60),
     ("estado", "Estado", 90), ("duracion", "Duración (s)", 90), ("demanda", "Demanda asociada", 120),
 )
+COLUMNAS_VALIDACION: Columnas = (
+    ("carril", "Carril", 70), ("clase", "Clase", 100), ("automatico", "Automático (ΣCa)", 130),
+    ("manual", "Manual (ΣCm)", 120), ("error", "Error Σ|Ca − Cm|", 130), ("precision", "Precisión", 100),
+)
+META_PRECISION = 90.0
+"""RNF-02: precisión del conteo ≥ 90 % frente al conteo manual."""
+FILAS_TABLA_VALIDACION = 13
 FILAS_TABLA_EJECUCIONES = 5
 FILAS_TABLA_DETALLE = 10
 
@@ -200,6 +209,11 @@ MODULOS = (
 def color_luz(luz: EstadoSemaforo, estado_actual: EstadoSemaforo) -> str:
     """RF-16: solo la luz del estado vigente se ve encendida."""
     return LUZ_ENCENDIDA[luz] if luz is estado_actual else LUZ_APAGADA[luz]
+
+
+def formatear_precision(precision: float | None) -> str:
+    """RF-15: precisión con un decimal y coma decimal; «—» si no está definida (sin conteo manual)."""
+    return "—" if precision is None else f"{precision:.1f} %".replace(".", ",")
 
 
 def formatear_tiempo(segundos: float) -> str:
@@ -790,6 +804,7 @@ class InterfazPrincipal(tk.Tk):
             "panel": self._crear_vista_panel(apilado),
             "parametros": self._crear_vista_parametros(apilado),
             "resultados": self._crear_vista_resultados(apilado),
+            "validacion": self._crear_vista_validacion(apilado),
         }
         for modulo in MODULOS:
             if modulo.clave not in self._vistas:
@@ -1083,6 +1098,72 @@ class InterfazPrincipal(tk.Tk):
                     ETIQUETA_PLAN[tipo], evento.marca_tiempo, evento.posicion, evento.estado.value.capitalize(),
                     evento.duracion, evento.demanda_asociada))
 
+    def _crear_vista_validacion(self, padre: tk.Frame) -> tk.Frame:
+        """RF-15: conteo manual de la ejecución elegida en Resultados; error y precisión por carril y clase."""
+        vista = tk.Frame(padre, bg=COLOR_FONDO)
+        tarjeta = tk.Frame(vista, bg=COLOR_TARJETA, padx=20, pady=14)
+        tarjeta.pack(fill="x")
+        self.etiqueta_validacion = tk.Label(tarjeta, font=(FUENTE, 11, "bold"), bg=COLOR_TARJETA, fg=COLOR_TEXTO)
+        self.etiqueta_validacion.pack(anchor="w")
+        tk.Label(tarjeta, justify="left", font=(FUENTE, 9), bg=COLOR_TARJETA, fg=COLOR_TEXTO_SUAVE,
+                 text="1. En Resultados, elegí la ejecución y exportá sus conteos a CSV.\n"
+                      "2. En ese archivo reemplazá la columna «cantidad» por el conteo manual: vehículos de cada clase "
+                      "dentro de la zona en el cuadro de cierre de cada intervalo (mismo criterio que el sistema).\n"
+                      "3. Cargalo acá. Se compara intervalo por intervalo y se guardan el conteo manual y las métricas."
+                 ).pack(anchor="w", pady=(6, 10))
+        acciones = tk.Frame(tarjeta, bg=COLOR_TARJETA)
+        acciones.pack(fill="x")
+        BotonPlano(acciones, "Cargar conteo manual y validar…", self.validar, primario=True).pack(side="left")
+        self.resumen_validacion = tk.Label(acciones, font=(FUENTE, 9, "bold"), bg=COLOR_TARJETA,
+                                           fg=COLOR_TEXTO_SUAVE, justify="left")
+        self.resumen_validacion.pack(side="left", padx=14)
+        marco = tk.Frame(vista, bg=COLOR_TARJETA, padx=8, pady=8)
+        marco.pack(fill="both", expand=True, pady=(12, 0))
+        self.tabla_validacion = self._crear_tabla(marco, COLUMNAS_VALIDACION, FILAS_TABLA_VALIDACION)
+        return vista
+
+    def _mostrar_ejecucion_a_validar(self) -> None:
+        id_ejecucion = self.ejecucion_resultados
+        self.etiqueta_validacion.configure(
+            text="Sin ejecuciones guardadas" if id_ejecucion is None
+            else f"Ejecución {id_ejecucion} (la elegida en Resultados)")
+
+    def validar(self, ruta: Path | str | None = None) -> None:
+        """RF-15 (CP-15): carga el conteo manual de la ejecución elegida y muestra error y precisión."""
+        id_ejecucion = self.ejecucion_resultados
+        if id_ejecucion is None:
+            messagebox.showwarning("Validación", "No hay ninguna ejecución para validar.")
+            return
+        if ruta is None:
+            ruta = filedialog.askopenfilename(
+                title=f"Conteo manual de la ejecución {id_ejecucion}", initialdir=RUTA_EXPORTACIONES.resolve(),
+                filetypes=[("CSV (separado por punto y coma)", "*.csv")])
+            if not ruta:
+                return  # el operador cerró el diálogo
+        try:
+            resultado = validar_ejecucion(id_ejecucion, ruta, self._ruta_base)
+        except ErrorConfiguracion as error:
+            registro.warning("%s", error)
+            messagebox.showerror("Conteo manual no válido", str(error))
+            return
+        self._mostrar_validacion(resultado)
+
+    def _mostrar_validacion(self, resultado: ResultadoValidacion) -> None:
+        self.tabla_validacion.delete(*self.tabla_validacion.get_children())
+        for metrica in (*resultado.metricas, resultado.total):
+            self.tabla_validacion.insert("", "end", values=(
+                "Total" if metrica.posicion is None else metrica.posicion,
+                "" if metrica.clase is None else ETIQUETA_CLASE[metrica.clase],
+                metrica.automatico, metrica.manual, metrica.error, formatear_precision(metrica.precision)))
+        precision = resultado.total.precision
+        texto = (f"{resultado.intervalos_comparados} intervalos comparados · precisión total "
+                 f"{formatear_precision(precision)} (meta RNF-02: ≥ {META_PRECISION:g} %)")
+        if resultado.intervalos_sin_par:
+            texto += f"\n{resultado.intervalos_sin_par} intervalos del conteo manual no tienen conteo automático"
+        cumple = precision is not None and precision >= META_PRECISION
+        self.resumen_validacion.configure(
+            text=texto, fg=LUZ_ENCENDIDA[EstadoSemaforo.VERDE if cumple else EstadoSemaforo.ROJO])
+
     def _crear_vista_pendiente(self, padre: tk.Frame, modulo: Modulo) -> tk.Frame:
         vista = tk.Frame(padre, bg=COLOR_FONDO)
         tarjeta = tk.Frame(vista, bg=COLOR_TARJETA, padx=28, pady=24)
@@ -1100,8 +1181,10 @@ class InterfazPrincipal(tk.Tk):
     def mostrar_vista(self, clave: str) -> None:
         """Muestra el módulo elegido en la barra lateral."""
         self._vista_actual = clave
-        if clave == "resultados":
+        if clave in ("resultados", "validacion"):
             self.actualizar_resultados()  # CU-03: siempre lo último guardado (p. ej. tras un análisis)
+        if clave == "validacion":
+            self._mostrar_ejecucion_a_validar()
         self._vistas[clave].tkraise()
         titulos = {m.clave: m.titulo for m in MODULOS}
         self._titulo_vista.configure(text=titulos[clave])

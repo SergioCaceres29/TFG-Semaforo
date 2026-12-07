@@ -44,13 +44,14 @@ from semaforo.modelos import (
     ProgresoEjecucion,
     RegistroConteo,
     ResultadoAnalisis,
+    ResultadoValidacion,
     ResumenEjecucion,
     TipoPlan,
     Zona,
     valor_en_instante,
 )
 from semaforo.persistencia import RepositorioSQLite
-from semaforo.validacion import ValidadorResultados
+from semaforo.validacion import DECIMALES_INTERVALO, ValidadorResultados
 from semaforo.visualizacion import Visualizador
 
 registro = logging.getLogger(__name__)
@@ -262,6 +263,44 @@ def exportar_conteos(id_ejecucion: int, ruta: Path | str, ruta_base: Path | str 
         return repositorio.exportar_csv(id_ejecucion, ruta)
     finally:
         repositorio.cerrar()
+
+
+def validar_ejecucion(id_ejecucion: int, ruta_csv: Path | str,
+                      ruta_base: Path | str = RUTA_BASE_DATOS) -> ResultadoValidacion:
+    """RF-15: carga el conteo manual (CSV con el formato de RF-14) y lo compara con el conteo de la ejecución.
+
+    Cada fila se ubica en su carril por el nombre del video. Guarda el conteo manual de cada video (reemplaza el
+    anterior) y las métricas de esta validación. ErrorConfiguracion si el archivo no sirve para esta ejecución.
+    """
+    registros = ValidadorResultados.cargar_conteo_manual(ruta_csv)
+    repositorio = RepositorioSQLite(ruta_base)
+    try:
+        repositorio.consultar_ejecucion(id_ejecucion)
+        videos = repositorio.videos_por_posicion(id_ejecucion)
+        posicion_por_video = {nombre: posicion for posicion, (_, nombre) in videos.items()}
+        ajenos = sorted({r.video for r in registros} - set(posicion_por_video))
+        if ajenos:
+            raise ErrorConfiguracion(f"El conteo manual tiene videos que no son de la ejecución {id_ejecucion}: "
+                                     f"{', '.join(ajenos)}.")
+        conteos = repositorio.consultar_conteos(id_ejecucion)
+        posicion_por_zona = _posicion_por_zona(repositorio, id_ejecucion) if conteos else {}
+        automatico = {(posicion_por_zona[c.id_zona], round(c.intervalo_inicio, DECIMALES_INTERVALO),
+                       round(c.intervalo_fin, DECIMALES_INTERVALO), c.clase): c.cantidad for c in conteos}
+        manual = {(posicion_por_video[r.video], r.intervalo_inicio, r.intervalo_fin, r.clase): r.cantidad
+                  for r in registros}
+        resultado = ValidadorResultados.calcular_metricas(automatico, manual)
+        if resultado.intervalos_comparados == 0:
+            raise ErrorConfiguracion("Ningún intervalo del conteo manual coincide con los conteos de la ejecución "
+                                     f"{id_ejecucion}. Exportá sus conteos y usá ese archivo como plantilla.")
+        for id_video, nombre in videos.values():
+            propios = [r for r in registros if r.video == nombre]
+            if propios:
+                repositorio.guardar_conteo_manual(id_video, propios)
+        repositorio.insertar_metricas_validacion(id_ejecucion, resultado.metricas)
+    finally:
+        repositorio.cerrar()
+    registro.info("Ejecución %d validada: %d intervalos comparados", id_ejecucion, resultado.intervalos_comparados)
+    return resultado
 
 
 VELOCIDADES_DEMOSTRACION = (1, 2)

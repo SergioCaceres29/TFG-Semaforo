@@ -1,5 +1,5 @@
 """Pruebas de persistencia.py: zonas (HU-02, RF-03), ejecuciones y conteos (HU-08, RF-11, RNF-09), eventos de
-fase de los planes (RF-12) y exportación CSV (RF-14, RNF-10)."""
+fase de los planes (RF-12), exportación CSV (RF-14, RNF-10) y conteo manual y métricas de validación (RF-15)."""
 
 import codecs
 import csv
@@ -15,8 +15,10 @@ from semaforo.modelos import (
     EstadoSemaforo,
     EventoFase,
     MetadatosVideo,
+    MetricaValidacion,
     Parametros,
     RegistroConteo,
+    RegistroConteoManual,
     TipoPlan,
     Zona,
 )
@@ -320,6 +322,55 @@ class TestExportacionCsv(unittest.TestCase):
         self.assertIn("ejecución", contenido[0])
         self.assertEqual({fila[2] for fila in contenido[1:]}, {"Sagrado Corazón"})
         self.assertIn("camión", {fila[6] for fila in contenido[1:]})
+
+
+class TestConteoManualYMetricas(unittest.TestCase):
+    """RF-15: conteo manual de referencia por video y métricas de validación por ejecución."""
+
+    def setUp(self):
+        self.repo = RepositorioSQLite()
+        self.videos, self.zonas = preparar_carriles(self.repo)
+        self.id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+
+    def tearDown(self):
+        self.repo.cerrar()
+
+    def manuales(self, id_video: int) -> list[tuple]:
+        return self.repo._conexion.execute(
+            "SELECT id_zona, id_clase, intervalo_inicio, intervalo_fin, cantidad_referencia FROM conteo_manual"
+            " WHERE id_video = ? ORDER BY id_conteo_manual", (id_video,)).fetchall()
+
+    def test_cp15_videos_de_la_ejecucion_por_carril(self):
+        """RF-15: el CSV identifica cada carril por el nombre de su video."""
+        self.assertEqual(self.repo.videos_por_posicion(self.id_ejecucion),
+                         {p: (self.videos[p], f"carril{p}.mp4") for p in (1, 2, 3)})
+
+    def test_cp15_conteo_manual_en_la_zona_del_video_y_reemplazo(self):
+        """RF-15: se guarda en la zona del carril del video; cargarlo de nuevo reemplaza el anterior."""
+        primero = [RegistroConteoManual("carril2.mp4", Clase.AUTO, 5, 0.0, 10.0),
+                   RegistroConteoManual("carril2.mp4", Clase.CAMION, 1, 0.0, 10.0)]
+        self.repo.guardar_conteo_manual(self.videos[2], primero)
+        self.assertEqual(self.manuales(self.videos[2]),
+                         [(self.zonas[2], 1, 0.0, 10.0, 5), (self.zonas[2], 3, 0.0, 10.0, 1)])
+        self.repo.guardar_conteo_manual(self.videos[2], [RegistroConteoManual("carril2.mp4", Clase.MOTO, 2, 0.0, 10.0)])
+        self.assertEqual(self.manuales(self.videos[2]), [(self.zonas[2], 2, 0.0, 10.0, 2)])
+
+    def test_cp15_video_sin_zona_no_admite_conteo_manual(self):
+        """RN-09: el conteo manual va asociado a una zona; sin zona es un error controlado."""
+        sin_zona = self.repo.registrar_video(metadatos("sin_zona.mp4"))
+        with self.assertRaises(ErrorConfiguracion):
+            self.repo.guardar_conteo_manual(sin_zona, [RegistroConteoManual("sin_zona.mp4", Clase.AUTO, 1, 0.0, 10.0)])
+
+    def test_cp15_metricas_por_zona_y_clase_sin_las_no_definidas(self):
+        """RF-15: una fila por carril y clase con precisión y error; con ΣCm = 0 no hay precisión y no se guarda."""
+        metricas = [MetricaValidacion(1, Clase.AUTO, 6, 7, 1), MetricaValidacion(3, Clase.MOTO, 0, 0, 0)]
+        self.assertEqual(self.repo.insertar_metricas_validacion(self.id_ejecucion, metricas), 1)
+        filas = self.repo._conexion.execute(
+            "SELECT id_ejecucion, id_zona, id_clase, precision, error_conteo FROM metrica_validacion").fetchall()
+        self.assertEqual(len(filas), 1)
+        self.assertEqual(filas[0][:3], (self.id_ejecucion, self.zonas[1], 1))
+        self.assertAlmostEqual(filas[0][3], 100 * 6 / 7)
+        self.assertEqual(filas[0][4], 1)
 
 
 VERDE, AMARILLO, ROJO = EstadoSemaforo.VERDE, EstadoSemaforo.AMARILLO, EstadoSemaforo.ROJO

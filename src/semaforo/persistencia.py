@@ -1,7 +1,8 @@
 """Persistencia (HU-08, RF-03, RF-11..14): único módulo con acceso a SQLite.
 
 Cubre videos y zonas virtuales (HU-02), ejecuciones y conteos (HU-08), eventos de fase de los planes (RF-12),
-la consulta de lo guardado de cada ejecución (RF-13) y la exportación de los conteos a CSV (RF-14).
+la consulta de lo guardado de cada ejecución (RF-13), la exportación de los conteos a CSV (RF-14) y el conteo manual
+con las métricas de validación (RF-15).
 `conteo` y `evento_fase` son de solo inserción (RNF-09); los triggers del esquema lo garantizan.
 """
 
@@ -17,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from semaforo.modelos import (
+    ENCABEZADO_CSV,
     POSICIONES_CARRIL,
     Clase,
     ErrorConfiguracion,
@@ -24,8 +26,10 @@ from semaforo.modelos import (
     EstadoSemaforo,
     EventoFase,
     MetadatosVideo,
+    MetricaValidacion,
     Parametros,
     RegistroConteo,
+    RegistroConteoManual,
     ResumenEjecucion,
     TipoPlan,
     Zona,
@@ -38,8 +42,6 @@ BASE_EN_MEMORIA = ":memory:"
 
 SEPARADOR_CSV = ";"
 """RNF-10: Excel en español usa la coma como separador decimal y espera ';' entre columnas."""
-ENCABEZADO_CSV = ("ejecución", "carril", "nombre del carril", "video", "intervalo inicio (s del video)",
-                  "intervalo fin (s del video)", "clase", "cantidad")
 CLASE_CSV = {"auto": "auto", "moto": "moto", "camion": "camión"}
 """Descripción de clase_vehiculo → texto del CSV (la base la guarda sin tilde)."""
 
@@ -226,6 +228,44 @@ class RepositorioSQLite:
             (id_ejecucion, tipo_plan.value)).fetchall()
         return [EventoFase(tipo_plan, posicion, EstadoSemaforo(estado), int(marca), duracion, demanda)
                 for posicion, estado, marca, duracion, demanda in filas]
+
+    def videos_por_posicion(self, id_ejecucion: int) -> dict[int, tuple[int, str]]:
+        """RF-15: (id_video, nombre de archivo) de cada carril (posición 1..3) de la ejecución."""
+        filas = self._conexion.execute(
+            "SELECT ev.posicion, v.id_video, v.nombre_archivo FROM ejecucion_video ev"
+            " JOIN video v ON v.id_video = ev.id_video WHERE ev.id_ejecucion = ?", (id_ejecucion,)).fetchall()
+        return {posicion: (id_video, nombre) for posicion, id_video, nombre in filas}
+
+    def guardar_conteo_manual(self, id_video: int, registros: Iterable[RegistroConteoManual]) -> None:
+        """RF-15: guarda el conteo manual del video en la zona de su carril; uno nuevo reemplaza al anterior.
+
+        `conteo_manual` es la referencia del video (no un resultado de la ejecución), así que no es de solo inserción.
+        """
+        id_zona = self._id_zona(id_video)
+        if id_zona is None:
+            raise ErrorConfiguracion("El video no tiene zona virtual: no se puede asociar el conteo manual.")
+        filas = [(id_video, id_zona, r.clase.descripcion, r.intervalo_inicio, r.intervalo_fin, r.cantidad)
+                 for r in registros]
+        with self._conexion:
+            self._conexion.execute("DELETE FROM conteo_manual WHERE id_video = ?", (id_video,))
+            self._conexion.executemany(
+                "INSERT INTO conteo_manual (id_video, id_zona, id_clase, intervalo_inicio, intervalo_fin,"
+                " cantidad_referencia) VALUES (?, ?, (SELECT id_clase FROM clase_vehiculo WHERE descripcion = ?),"
+                " ?, ?, ?)", filas)
+
+    def insertar_metricas_validacion(self, id_ejecucion: int, metricas: Iterable[MetricaValidacion]) -> int:
+        """RF-15: guarda precisión y error por carril y clase; las de precisión no definida (ΣCm = 0) no se guardan.
+
+        Cada validación agrega filas nuevas (historial). Devuelve cuántas se guardaron.
+        """
+        zonas = self.zonas_por_posicion(id_ejecucion)
+        filas = [(id_ejecucion, zonas[m.posicion], m.clase.descripcion, m.precision, m.error) for m in metricas
+                 if m.precision is not None and m.posicion is not None and m.clase is not None]
+        with self._conexion:
+            self._conexion.executemany(
+                "INSERT INTO metrica_validacion (id_ejecucion, id_zona, id_clase, precision, error_conteo)"
+                " VALUES (?, ?, (SELECT id_clase FROM clase_vehiculo WHERE descripcion = ?), ?, ?)", filas)
+        return len(filas)
 
     def exportar_csv(self, id_ejecucion: int, ruta: Path | str) -> int:
         """RF-14, RNF-10: escribe los conteos de la ejecución en `ruta` y devuelve cuántas filas de datos tiene.

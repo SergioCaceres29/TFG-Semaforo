@@ -479,6 +479,39 @@ class TestResultadosVentana(VentanaConVideos):
         dialogo.assert_not_called()
         self.showwarning.assert_called_once()
 
+    def test_cp15_valida_la_ejecucion_elegida_con_su_exportacion(self):
+        """RF-15: el CSV exportado, usado como conteo manual sin cambios, da error 0 en cada carril y clase."""
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("resultados")
+        ruta = self.carpeta / "manual.csv"
+        self.ventana.exportar_csv(ruta)
+        self.ventana.mostrar_vista("validacion")
+        self.assertIn(str(self.ventana.id_ejecucion), self.ventana.etiqueta_validacion.cget("text"))
+        self.ventana.validar(ruta)
+        filas = self.filas(self.ventana.tabla_validacion)
+        self.assertEqual(len(filas), len(POSICIONES_CARRIL) * len(Clase) + 1)
+        self.assertEqual(filas[-1][0], "Total")
+        self.assertEqual({fila[4] for fila in filas}, {"0"})
+        self.assertIn("intervalos comparados", self.ventana.resumen_validacion.cget("text"))
+
+    def test_cp15_sin_ejecucion_avisa_y_archivo_invalido_informa(self):
+        """RF-15, RNF-05: sin ejecución no abre el diálogo; un archivo que no es un conteo muestra un error."""
+        self.ventana.mostrar_vista("validacion")
+        with mock.patch("semaforo.interfaz.filedialog.askopenfilename") as dialogo:
+            self.ventana.validar()
+        dialogo.assert_not_called()
+        self.showwarning.assert_called_once()
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("validacion")
+        basura = self.carpeta / "basura.csv"
+        basura.write_text("no es un conteo", encoding="utf-8")
+        with mock.patch("semaforo.interfaz.messagebox.showerror") as error:
+            self.ventana.validar(basura)
+        error.assert_called_once()
+        self.assertEqual(self.ventana.tabla_validacion.get_children(), ())
+
     def test_cp14_error_al_escribir_se_informa(self):
         """RNF-05: si no se puede escribir (p. ej. el CSV está abierto en Excel) se informa y la app sigue."""
         self.trazar_zonas()

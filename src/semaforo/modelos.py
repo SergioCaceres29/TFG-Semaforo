@@ -150,6 +150,57 @@ class RegistroConteo:
     intervalo_fin: float
 
 
+ENCABEZADO_CSV = ("ejecución", "carril", "nombre del carril", "video", "intervalo inicio (s del video)",
+                  "intervalo fin (s del video)", "clase", "cantidad")
+"""RF-14, RF-15: columnas del CSV de conteos. El conteo manual se carga con el mismo formato (se exporta la ejecución
+y se reemplaza la columna cantidad), así comparte intervalos con el conteo automático."""
+
+ClaveConteo = tuple[int, float, float, Clase]
+"""RF-15: (posición del carril, intervalo_inicio, intervalo_fin, clase), con los límites en segundos del video."""
+
+
+@dataclass(frozen=True)
+class RegistroConteoManual:
+    """RF-15: conteo de referencia de un video, contado a mano con el mismo criterio que RN-03."""
+
+    video: str
+    clase: Clase
+    cantidad: int
+    intervalo_inicio: float
+    intervalo_fin: float
+
+
+@dataclass(frozen=True)
+class MetricaValidacion:
+    """RF-15: Σ del conteo automático (Ca) y manual (Cm) de un carril y clase sobre los intervalos comparados.
+
+    En el total de la validación, posición y clase son None.
+
+    error = Σ|Ca − Cm| (por intervalo); precisión = (1 − error / ΣCm) × 100, None si ΣCm = 0 (no está definida).
+    """
+
+    posicion: int | None
+    clase: Clase | None
+    automatico: int
+    manual: int
+    error: int
+
+    @property
+    def precision(self) -> float | None:
+        """RF-15: (1 − Σ|Ca − Cm| / ΣCm) × 100."""
+        return None if self.manual == 0 else (1 - self.error / self.manual) * 100
+
+
+@dataclass(frozen=True)
+class ResultadoValidacion:
+    """RF-15: métricas por carril y clase, total y cuántos intervalos se compararon o quedaron sin par automático."""
+
+    metricas: tuple[MetricaValidacion, ...]
+    total: MetricaValidacion
+    intervalos_comparados: int
+    intervalos_sin_par: int
+
+
 @dataclass(frozen=True)
 class Deteccion:
     """RF-04, RF-05: vehículo detectado en un cuadro, con su caja en píxeles de ese cuadro."""

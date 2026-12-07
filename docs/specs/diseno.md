@@ -34,7 +34,9 @@ Visualizador     : dibujar_detecciones(), dibujar_zonas(), dibujar_conteos(), di
 RepositorioSQLite: insertar_ejecucion(), actualizar_estado_ejecucion(), insertar_conteo(),
                    insertar_evento_fase(id_ejecucion, eventos) (ambos planes en una transacción), consultar_conteos(),
                    consultar_plan(id_ejecucion, tipo_plan) -> list[EventoFase], zonas_por_posicion(id_ejecucion), exportar_csv(id_ejecucion, ruta) -> filas (RF-14)
-ValidadorResultados: cargar_conteo_manual(), calcular_metricas(), calcular_comparacion_planes(), generar_reporte()
+ValidadorResultados: cargar_conteo_manual(ruta) -> list[RegistroConteoManual], calcular_metricas(automatico, manual)
+                   -> ResultadoValidacion (RF-15; claves (posición, inicio, fin, clase)), calcular_comparacion_planes(),
+                   generar_reporte()
                    (HU-09: calcular_comparacion_planes(planes, demanda) -> {TipoPlan: MetricasPlan} y
                    calcular_metricas_plan(eventos, demanda); demanda_en_instante y SerieDemanda pasaron a modelos.py
                    para que la usen decision.py y validacion.py sin romper las reglas de dependencia)
