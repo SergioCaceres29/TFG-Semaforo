@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 from semaforo.modelos import Clase, Deteccion, Zona
-from semaforo.visualizacion import COLOR_CLASE, COLOR_ZONA, Visualizador
+from semaforo.visualizacion import COLOR_CLASE, COLOR_ZONA, Visualizador, _se_solapan
 
 ANCHO, ALTO = 640, 360
 ZONA = Zona("Ruta 14", ((100, 100), (500, 100), (500, 300), (100, 300)), id_zona=1)
@@ -48,6 +48,24 @@ class TestDibujos(unittest.TestCase):
         etiqueta = imagen[130:149, 201:260]
         self.assertTrue((etiqueta == COLOR_CLASE[Clase.AUTO]).all(axis=2).any())
         self.assertTrue((etiqueta != COLOR_CLASE[Clase.AUTO]).any(axis=2).any())  # texto sobre el fondo
+
+    def test_cp09_ca01_etiquetas_de_vehiculos_contiguos_no_se_tapan(self):
+        """HU-07 CA-01: en una fila de vehículos cada etiqueta busca lugar (arriba, dentro o debajo de su caja)."""
+        fila = [Deteccion(Clase.AUTO, 0.55 + i / 100, 100 + 30 * i, 150, 160 + 30 * i, 220) for i in range(4)]
+        etiquetas = Visualizador.dibujar_detecciones(cuadro_negro(), fila)
+        self.assertEqual(len(etiquetas), len(fila))
+        self.assertFalse(any(_se_solapan(a, b) for i, a in enumerate(etiquetas) for b in etiquetas[i + 1:]))
+
+    def test_cp09_ca01_sin_lugar_la_etiqueta_se_omite_pero_la_caja_queda(self):
+        """HU-07 CA-01: con cajas superpuestas, la de mayor confianza conserva la etiqueta arriba; el resto, si no hay
+        lugar libre, queda sin texto pero con su caja del color de la clase."""
+        iguales = [Deteccion(Clase.MOTO, 0.5 + i / 10, 200, 150, 260, 200) for i in range(5)]
+        imagen = cuadro_negro()
+        etiquetas = Visualizador.dibujar_detecciones(imagen, iguales)
+        self.assertEqual(len(etiquetas), 3)  # arriba, dentro y debajo de la caja
+        self.assertLessEqual(etiquetas[0][3], 150)  # la de mayor confianza apoya sobre el borde superior de la caja
+        self.assertFalse(any(_se_solapan(a, b) for i, a in enumerate(etiquetas) for b in etiquetas[i + 1:]))
+        self.assertEqual(tuple(imagen[175, 200]), COLOR_CLASE[Clase.MOTO])
 
     def test_cp09_ca01_las_tres_clases_se_distinguen_por_color(self):
         """RN-02: auto, moto y camión tienen colores distintos."""

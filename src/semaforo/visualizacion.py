@@ -16,6 +16,8 @@ import numpy as np
 from semaforo.modelos import Clase, Deteccion, ErrorVideo, Zona
 
 ColorBGR = tuple[int, int, int]
+Rectangulo = tuple[int, int, int, int]
+"""(x1, y1, x2, y2) en píxeles de la imagen dibujada."""
 
 COLOR_CLASE: dict[Clase, ColorBGR] = {
     Clase.AUTO: (255, 140, 79),    # azul, #4f8cff
@@ -64,15 +66,28 @@ class Visualizador:
         return Visualizador.componer_analisis(cuadro, (), zona, conteo, ancho_max, alto_max)
 
     @staticmethod
-    def dibujar_detecciones(imagen: np.ndarray, detecciones: Sequence[Deteccion], escala: float = 1.0) -> None:
-        """HU-07 CA-01 / RN-02: caja de cada vehículo con el color y el nombre de su clase."""
-        for deteccion in detecciones:
-            color = COLOR_CLASE[deteccion.clase]
-            x1, y1 = round(deteccion.x1 * escala), round(deteccion.y1 * escala)
-            x2, y2 = round(deteccion.x2 * escala), round(deteccion.y2 * escala)
-            cv2.rectangle(imagen, (x1, y1), (x2, y2), color, GROSOR_LINEA)
-            _escribir(imagen, f"{deteccion.clase.descripcion} {deteccion.confianza:.2f}", x1, y1, color,
-                      COLOR_TEXTO_ETIQUETA)
+    def dibujar_detecciones(imagen: np.ndarray, detecciones: Sequence[Deteccion], escala: float = 1.0
+                            ) -> list[Rectangulo]:
+        """HU-07 CA-01 / RN-02: caja de cada vehículo con el color de su clase y una etiqueta con clase y confianza.
+
+        Las etiquetas no se tapan entre sí: de mayor a menor confianza, cada una va arriba de su caja, dentro (arriba)
+        o debajo, en el primer lugar libre; si no hay ninguno se omite el texto y queda la caja. Devuelve los
+        rectángulos de las etiquetas dibujadas.
+        """
+        cajas = [(d, round(d.x1 * escala), round(d.y1 * escala), round(d.x2 * escala), round(d.y2 * escala))
+                 for d in sorted(detecciones, key=lambda d: d.confianza, reverse=True)]
+        for deteccion, x1, y1, x2, y2 in cajas:
+            cv2.rectangle(imagen, (x1, y1), (x2, y2), COLOR_CLASE[deteccion.clase], GROSOR_LINEA)
+        etiquetas: list[Rectangulo] = []
+        for deteccion, x1, y1, _, y2 in cajas:  # después de todas las cajas, para que ninguna tape una etiqueta
+            texto = f"{deteccion.clase.descripcion} {deteccion.confianza:.2f}"
+            alto = _rectangulo_texto(texto, 0, 0)[3]
+            lugares = (_rectangulo_texto(texto, x1, y_base) for y_base in (y1, y1 + alto, y2 + alto))
+            libre = next((r for r in lugares if not any(_se_solapan(r, otra) for otra in etiquetas)), None)
+            if libre is not None:
+                _escribir(imagen, texto, libre[0], libre[3], COLOR_CLASE[deteccion.clase], COLOR_TEXTO_ETIQUETA)
+                etiquetas.append(libre)
+        return etiquetas
 
     @staticmethod
     def dibujar_zonas(imagen: np.ndarray, zona: Zona, escala: float = 1.0) -> None:
@@ -100,13 +115,25 @@ def _reducir(cuadro: np.ndarray, ancho_max: int, alto_max: int) -> tuple[np.ndar
     return cv2.resize(cuadro, tamano, interpolation=cv2.INTER_AREA), escala
 
 
+def _rectangulo_texto(texto: str, x: int, y_base: int) -> Rectangulo:
+    """(x1, y1, x2, y2) del fondo de un texto cuyo borde inferior queda en y_base, sin salirse por arriba."""
+    (ancho, alto), base = cv2.getTextSize(texto, FUENTE, ESCALA_FUENTE, GROSOR_TEXTO)
+    alto_total = alto + base + 2 * MARGEN_TEXTO
+    y_inferior = max(y_base, alto_total)
+    return x, y_inferior - alto_total, x + ancho + 2 * MARGEN_TEXTO, y_inferior
+
+
+def _se_solapan(a: Rectangulo, b: Rectangulo) -> bool:
+    """True si dos rectángulos (x1, y1, x2, y2) comparten área."""
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
 def _escribir(imagen: np.ndarray, texto: str, x: int, y_base: int, fondo: ColorBGR, color: ColorBGR) -> None:
     """Texto sobre un rectángulo de fondo cuyo borde inferior queda en y_base (dentro de la imagen)."""
-    (ancho, alto), base = cv2.getTextSize(texto, FUENTE, ESCALA_FUENTE, GROSOR_TEXTO)
-    y_inferior = max(y_base, alto + base + 2 * MARGEN_TEXTO)
-    y_superior = y_inferior - alto - base - 2 * MARGEN_TEXTO
-    cv2.rectangle(imagen, (x, y_superior), (x + ancho + 2 * MARGEN_TEXTO, y_inferior), fondo, cv2.FILLED)
-    cv2.putText(imagen, texto, (x + MARGEN_TEXTO, y_inferior - base - MARGEN_TEXTO), FUENTE, ESCALA_FUENTE, color,
+    x1, y1, x2, y2 = _rectangulo_texto(texto, x, y_base)
+    _, base = cv2.getTextSize(texto, FUENTE, ESCALA_FUENTE, GROSOR_TEXTO)
+    cv2.rectangle(imagen, (x1, y1), (x2, y2), fondo, cv2.FILLED)
+    cv2.putText(imagen, texto, (x1 + MARGEN_TEXTO, y2 - base - MARGEN_TEXTO), FUENTE, ESCALA_FUENTE, color,
                 GROSOR_TEXTO, cv2.LINE_AA)
 
 
