@@ -1,12 +1,13 @@
 """Persistencia (HU-08, RF-03, RF-11..14): único módulo con acceso a SQLite.
 
-Cubre videos y zonas virtuales (HU-02), ejecuciones y conteos (HU-08), eventos de fase de los planes (RF-12) y
-la consulta de lo guardado de cada ejecución (RF-13).
+Cubre videos y zonas virtuales (HU-02), ejecuciones y conteos (HU-08), eventos de fase de los planes (RF-12),
+la consulta de lo guardado de cada ejecución (RF-13) y la exportación de los conteos a CSV (RF-14).
 `conteo` y `evento_fase` son de solo inserción (RNF-09); los triggers del esquema lo garantizan.
 """
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import sqlite3
@@ -34,6 +35,13 @@ registro = logging.getLogger(__name__)
 
 RUTA_ESQUEMA = Path(__file__).with_name("esquema.sql")
 BASE_EN_MEMORIA = ":memory:"
+
+SEPARADOR_CSV = ";"
+"""RNF-10: Excel en español usa la coma como separador decimal y espera ';' entre columnas."""
+ENCABEZADO_CSV = ("ejecución", "carril", "nombre del carril", "video", "intervalo inicio (s del video)",
+                  "intervalo fin (s del video)", "clase", "cantidad")
+CLASE_CSV = {"auto": "auto", "moto": "moto", "camion": "camión"}
+"""Descripción de clase_vehiculo → texto del CSV (la base la guarda sin tilde)."""
 
 
 class RepositorioSQLite:
@@ -219,6 +227,33 @@ class RepositorioSQLite:
         return [EventoFase(tipo_plan, posicion, EstadoSemaforo(estado), int(marca), duracion, demanda)
                 for posicion, estado, marca, duracion, demanda in filas]
 
+    def exportar_csv(self, id_ejecucion: int, ruta: Path | str) -> int:
+        """RF-14, RNF-10: escribe los conteos de la ejecución en `ruta` y devuelve cuántas filas de datos tiene.
+
+        Una fila por intervalo, carril y clase, ordenadas por intervalo y carril. utf-8 con BOM, separador ';' y coma
+        decimal para que Excel en español lo abra con sus columnas y tildes. Solo lee la base.
+        """
+        self.consultar_ejecucion(id_ejecucion)  # ErrorConfiguracion si no existe
+        filas = self._conexion.execute(
+            "SELECT ev.posicion, z.nombre_carril, v.nombre_archivo, c.intervalo_inicio, c.intervalo_fin,"
+            " cv.descripcion, c.cantidad FROM conteo c"
+            " JOIN zona_virtual z ON z.id_zona = c.id_zona"
+            " JOIN ejecucion_video ev ON ev.id_ejecucion = c.id_ejecucion AND ev.id_video = z.id_video"
+            " JOIN video v ON v.id_video = z.id_video"
+            " JOIN clase_vehiculo cv ON cv.id_clase = c.id_clase"
+            " WHERE c.id_ejecucion = ? ORDER BY c.intervalo_inicio, ev.posicion, c.id_clase",
+            (id_ejecucion,)).fetchall()
+        ruta = Path(ruta)
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        with ruta.open("w", encoding="utf-8-sig", newline="") as archivo:
+            escritor = csv.writer(archivo, delimiter=SEPARADOR_CSV)
+            escritor.writerow(ENCABEZADO_CSV)
+            escritor.writerows(
+                (id_ejecucion, posicion, nombre, video, _decimal(inicio), _decimal(fin), CLASE_CSV[clase], cantidad)
+                for posicion, nombre, video, inicio, fin, clase, cantidad in filas)
+        registro.info("Ejecución %d exportada a %s (%d filas)", id_ejecucion, ruta, len(filas))
+        return len(filas)
+
     def cerrar(self) -> None:
         """Cierra la conexión con la base."""
         self._conexion.close()
@@ -227,3 +262,8 @@ class RepositorioSQLite:
         fila = self._conexion.execute("SELECT id_zona FROM zona_virtual WHERE id_video = ?",
                                       (id_video,)).fetchone()
         return None if fila is None else fila[0]
+
+
+def _decimal(segundos: float) -> str:
+    """RNF-10: número con coma decimal (20.5 → '20,5'; 10.0 → '10')."""
+    return f"{segundos:g}".replace(".", ",")

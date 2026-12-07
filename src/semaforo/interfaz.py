@@ -43,6 +43,7 @@ from semaforo.nucleo import (
     ETIQUETAS_PARAMETROS,
     PARAMETROS_INICIALES,
     RUTA_BASE_DATOS,
+    RUTA_EXPORTACIONES,
     VELOCIDADES_DEMOSTRACION,
     CarrilAnalisis,
     DetalleEjecucion,
@@ -56,7 +57,9 @@ from semaforo.nucleo import (
     configurar_parametros,
     crear_gestor_zonas,
     detalle_ejecucion,
+    exportar_conteos,
     listar_ejecuciones,
+    nombre_exportacion,
     validar_videos_carriles,
     vista_previa,
 )
@@ -186,13 +189,11 @@ MODULOS = (
            "video avanza en verde o amarillo y se detiene en rojo; comparación del "
            "tiempo de verde sin demanda y la espera acumulada de ambos planes."),
     Modulo("resultados", "Resultados",
-           "Sprint 1 · HU-08; Sprint 3 · RF-12; Cierre · RF-13 — Conteos por intervalo, "
-           "eventos de fase de cada plan y parámetros de cada ejecución."),
+           "Sprint 1 · HU-08; Sprint 3 · RF-12; Cierre · RF-13, RF-14 — Conteos por intervalo, "
+           "eventos de fase de cada plan, parámetros de cada ejecución y exportación de los conteos a CSV."),
     Modulo("validacion", "Validación",
            "Cierre · RF-15 — Carga del conteo manual y cálculo de error y "
            "precisión por carril y clase."),
-    Modulo("exportar", "Exportar CSV",
-           "Cierre · RF-14 — Exportación de los conteos a CSV (utf-8-sig)."),
 )
 
 
@@ -954,6 +955,7 @@ class InterfazPrincipal(tk.Tk):
         tk.Label(encabezado, text="elegí una para ver lo registrado · la más reciente primero", font=(FUENTE, 8),
                  bg=COLOR_TARJETA, fg=COLOR_TEXTO_SUAVE).pack(side="left", padx=12)
         BotonPlano(encabezado, "⟳  Actualizar", self.actualizar_resultados).pack(side="right")
+        BotonPlano(encabezado, "⤓  Exportar CSV", self.exportar_csv).pack(side="right", padx=(0, 8))
         self.tabla_ejecuciones = self._crear_tabla(lista, COLUMNAS_EJECUCIONES, FILAS_TABLA_EJECUCIONES)
         self.tabla_ejecuciones.bind("<<TreeviewSelect>>", lambda _evento: self._mostrar_detalle_seleccionado())
 
@@ -1022,6 +1024,28 @@ class InterfazPrincipal(tk.Tk):
         self.tabla_ejecuciones.selection_set(iid)
         self.tabla_ejecuciones.see(iid)
         self._mostrar_detalle_seleccionado()
+
+    def exportar_csv(self, ruta: Path | str | None = None) -> None:
+        """RF-14: guarda los conteos de la ejecución elegida en un CSV; sin `ruta`, la pide con el diálogo."""
+        id_ejecucion = self.ejecucion_resultados
+        if id_ejecucion is None:
+            messagebox.showwarning("Exportar CSV", "No hay ninguna ejecución elegida.")
+            return
+        if ruta is None:
+            RUTA_EXPORTACIONES.mkdir(parents=True, exist_ok=True)
+            ruta = filedialog.asksaveasfilename(
+                title=f"Exportar los conteos de la ejecución {id_ejecucion}", initialdir=RUTA_EXPORTACIONES.resolve(),
+                initialfile=nombre_exportacion(id_ejecucion), defaultextension=".csv",
+                filetypes=[("CSV (separado por punto y coma)", "*.csv")])
+            if not ruta:
+                return  # el operador cerró el diálogo
+        try:
+            filas = exportar_conteos(id_ejecucion, ruta, self._ruta_base)
+        except (OSError, ErrorConfiguracion) as error:  # p. ej. el archivo está abierto en Excel
+            registro.warning("%s", error)
+            messagebox.showerror("Exportar CSV", f"No se pudo guardar el archivo:\n{error}")
+            return
+        messagebox.showinfo("Exportar CSV", f"Ejecución {id_ejecucion}: {filas} filas de conteo guardadas en\n{ruta}")
 
     def _mostrar_detalle_seleccionado(self) -> None:
         id_ejecucion = self.ejecucion_resultados

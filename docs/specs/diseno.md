@@ -33,7 +33,7 @@ Visualizador     : dibujar_detecciones(), dibujar_zonas(), dibujar_conteos(), di
                    (HU-07: componer_analisis(cuadro, detecciones, zona, conteo, ancho_max, alto_max) -> bytes PPM)
 RepositorioSQLite: insertar_ejecucion(), actualizar_estado_ejecucion(), insertar_conteo(),
                    insertar_evento_fase(id_ejecucion, eventos) (ambos planes en una transacción), consultar_conteos(),
-                   consultar_plan(id_ejecucion, tipo_plan) -> list[EventoFase], zonas_por_posicion(id_ejecucion), exportar_csv()
+                   consultar_plan(id_ejecucion, tipo_plan) -> list[EventoFase], zonas_por_posicion(id_ejecucion), exportar_csv(id_ejecucion, ruta) -> filas (RF-14)
 ValidadorResultados: cargar_conteo_manual(), calcular_metricas(), calcular_comparacion_planes(), generar_reporte()
                    (HU-09: calcular_comparacion_planes(planes, demanda) -> {TipoPlan: MetricasPlan} y
                    calcular_metricas_plan(eventos, demanda); demanda_en_instante y SerieDemanda pasaron a modelos.py

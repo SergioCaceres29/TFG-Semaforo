@@ -246,6 +246,24 @@ def detalle_ejecucion(id_ejecucion: int, ruta_base: Path | str = RUTA_BASE_DATOS
                             planes)
 
 
+RUTA_EXPORTACIONES = Path("datos") / "exportaciones"
+"""RF-14: carpeta que se propone al guardar el CSV."""
+
+
+def nombre_exportacion(id_ejecucion: int) -> str:
+    """RF-14: nombre de archivo que se propone para los conteos de una ejecución."""
+    return f"conteos_ejecucion_{id_ejecucion}.csv"
+
+
+def exportar_conteos(id_ejecucion: int, ruta: Path | str, ruta_base: Path | str = RUTA_BASE_DATOS) -> int:
+    """RF-14, RNF-10: conteos de la ejecución a CSV; devuelve las filas de datos escritas (solo lee la base)."""
+    repositorio = RepositorioSQLite(ruta_base)
+    try:
+        return repositorio.exportar_csv(id_ejecucion, ruta)
+    finally:
+        repositorio.cerrar()
+
+
 VELOCIDADES_DEMOSTRACION = (1, 2)
 """HU-09 CA-03: velocidad normal o doble."""
 EPSILON_CUADRO = 1e-9

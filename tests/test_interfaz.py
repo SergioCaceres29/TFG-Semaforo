@@ -4,6 +4,7 @@ Las de presentación no abren ventana. Las demás crean la ventana oculta (se sa
 cargan mp4 sintéticos; el análisis usa un detector simulado y una base en un archivo temporal.
 """
 
+import csv
 import tempfile
 import threading
 import tkinter as tk
@@ -22,7 +23,7 @@ from semaforo.interfaz import (
     rectangulo_video,
 )
 from semaforo.nucleo import PARAMETROS_INICIALES, GestorEjecucion, comparar_planes, crear_gestor_zonas
-from semaforo.modelos import POSICIONES_CARRIL, EstadoEjecucion, EstadoSemaforo, TipoPlan
+from semaforo.modelos import POSICIONES_CARRIL, Clase, EstadoEjecucion, EstadoSemaforo, TipoPlan
 from semaforo.persistencia import RepositorioSQLite
 from tests.fabrica_videos import CUADROS_PRUEBA, FPS_PRUEBA, crear_corrupto, crear_mp4
 from tests.test_nucleo import PARAMETROS_ANALISIS, ZONA_COMPLETA, DetectorFalso
@@ -456,6 +457,37 @@ class TestResultadosVentana(VentanaConVideos):
         self.assertEqual(self.ventana._id_detalle, primera)
         self.ventana.actualizar_resultados()
         self.assertEqual(self.ventana.ejecucion_resultados, primera)  # al actualizar se conserva la elegida
+
+    def test_cp14_exporta_los_conteos_de_la_ejecucion_elegida(self):
+        """RF-14: Exportar CSV guarda los conteos de la ejecución elegida, uno por intervalo, carril y clase."""
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("resultados")
+        ruta = self.carpeta / "exportacion" / "conteos.csv"
+        self.ventana.exportar_csv(ruta)
+        with ruta.open(encoding="utf-8-sig", newline="") as archivo:
+            filas = list(csv.reader(archivo, delimiter=";"))
+        self.assertEqual(len(filas) - 1, len(self.filas(self.ventana.tabla_conteos)) * len(Clase))
+        self.assertEqual({fila[0] for fila in filas[1:]}, {str(self.ventana.id_ejecucion)})
+        self.assertEqual(self.showinfo.call_args.args[0], "Exportar CSV")  # el aviso anterior es el del análisis
+
+    def test_cp14_sin_ejecucion_elegida_avisa_y_no_escribe(self):
+        """RF-14: sin ejecuciones guardadas no se abre el diálogo ni se crea ningún archivo."""
+        self.ventana.mostrar_vista("resultados")
+        with mock.patch("semaforo.interfaz.filedialog.asksaveasfilename") as dialogo:
+            self.ventana.exportar_csv()
+        dialogo.assert_not_called()
+        self.showwarning.assert_called_once()
+
+    def test_cp14_error_al_escribir_se_informa(self):
+        """RNF-05: si no se puede escribir (p. ej. el CSV está abierto en Excel) se informa y la app sigue."""
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("resultados")
+        with mock.patch("semaforo.interfaz.exportar_conteos", side_effect=PermissionError("archivo en uso")), \
+                mock.patch("semaforo.interfaz.messagebox.showerror") as error:
+            self.ventana.exportar_csv(self.carpeta / "conteos.csv")
+        error.assert_called_once()
 
 
 if __name__ == "__main__":

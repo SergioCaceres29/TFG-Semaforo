@@ -1,6 +1,8 @@
-"""Pruebas de persistencia.py: zonas (HU-02, RF-03), ejecuciones y conteos (HU-08, RF-11, RNF-09) y eventos de
-fase de los planes (RF-12)."""
+"""Pruebas de persistencia.py: zonas (HU-02, RF-03), ejecuciones y conteos (HU-08, RF-11, RNF-09), eventos de
+fase de los planes (RF-12) y exportación CSV (RF-14, RNF-10)."""
 
+import codecs
+import csv
 import sqlite3
 import tempfile
 import unittest
@@ -18,7 +20,7 @@ from semaforo.modelos import (
     TipoPlan,
     Zona,
 )
-from semaforo.persistencia import RepositorioSQLite
+from semaforo.persistencia import ENCABEZADO_CSV, RepositorioSQLite
 
 TRIANGULO = ((0, 0), (100, 0), (50, 80))
 CUADRADO = ((10, 10), (200, 10), (200, 200), (10, 200))
@@ -252,6 +254,72 @@ class TestRegistroConteos(unittest.TestCase):
         self.repo.insertar_conteo(id_ejecucion, self.zonas[2], {Clase.AUTO: 1}, 0.0, 10.0)
         with self.assertRaises(ErrorConfiguracion):
             self.repo.eliminar_zona(self.videos[2])
+
+
+class TestExportacionCsv(unittest.TestCase):
+    """RF-14 (CP-14) y RNF-10 (CP-26): conteos de una ejecución a CSV, legible en Excel en español."""
+
+    def setUp(self):
+        self.repo = RepositorioSQLite()
+        self.videos, self.zonas = preparar_carriles(self.repo)
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        self.carpeta = Path(carpeta.name)
+        self.ruta = self.carpeta / "conteos.csv"
+
+    def tearDown(self):
+        self.repo.cerrar()
+
+    def leer(self) -> list[list[str]]:
+        with self.ruta.open(encoding="utf-8-sig", newline="") as archivo:
+            return list(csv.reader(archivo, delimiter=";"))
+
+    def test_cp14_csv_con_una_fila_por_intervalo_carril_y_clase(self):
+        """RF-14: encabezado y una fila por intervalo, carril y clase, ordenadas por intervalo y carril."""
+        id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        self.repo.insertar_conteo(id_ejecucion, self.zonas[2], {Clase.AUTO: 3, Clase.CAMION: 1}, 0.0, 10.0)
+        self.repo.insertar_conteo(id_ejecucion, self.zonas[1], {Clase.MOTO: 2}, 0.0, 10.0)
+        self.repo.insertar_conteo(id_ejecucion, self.zonas[1], {}, 10.0, 20.5)
+        filas = self.repo.exportar_csv(id_ejecucion, self.ruta)
+        contenido = self.leer()
+        self.assertEqual(filas, 9)
+        self.assertEqual(contenido[0], list(ENCABEZADO_CSV))
+        self.assertEqual(contenido[1:4], [
+            [str(id_ejecucion), "1", "Ruta 14", "carril1.mp4", "0", "10", "auto", "0"],
+            [str(id_ejecucion), "1", "Ruta 14", "carril1.mp4", "0", "10", "moto", "2"],
+            [str(id_ejecucion), "1", "Ruta 14", "carril1.mp4", "0", "10", "camión", "0"],
+        ])
+        self.assertEqual([fila[1] for fila in contenido[4:7]], ["2", "2", "2"])
+        self.assertEqual(contenido[-1][4:6], ["10", "20,5"])  # coma decimal, como la lee Excel en español
+
+    def test_cp14_solo_exporta_la_ejecucion_pedida(self):
+        """RF-14, RN-09: otra ejecución con los mismos videos no se mezcla en el archivo."""
+        primera = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        segunda = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        self.repo.insertar_conteo(primera, self.zonas[1], {Clase.AUTO: 1}, 0.0, 10.0)
+        self.repo.insertar_conteo(segunda, self.zonas[1], {Clase.AUTO: 7}, 0.0, 10.0)
+        self.repo.exportar_csv(segunda, self.ruta)
+        self.assertEqual({fila[0] for fila in self.leer()[1:]}, {str(segunda)})
+
+    def test_cp14_sin_conteos_solo_encabezado_y_ejecucion_inexistente(self):
+        """RF-14: una ejecución abortada sin conteos da un CSV con el encabezado; una inexistente, error controlado."""
+        id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        self.assertEqual(self.repo.exportar_csv(id_ejecucion, self.ruta), 0)
+        self.assertEqual(self.leer(), [list(ENCABEZADO_CSV)])
+        with self.assertRaises(ErrorConfiguracion):
+            self.repo.exportar_csv(99, self.carpeta / "otra.csv")
+
+    def test_cp26_csv_conserva_tildes_y_estructura(self):
+        """RNF-10: BOM utf-8 (Excel detecta la codificación), separador ';' y todas las filas con 8 columnas."""
+        id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        self.repo.insertar_conteo(id_ejecucion, self.zonas[2], {Clase.CAMION: 2}, 0.0, 10.0)
+        self.repo.exportar_csv(id_ejecucion, self.ruta)
+        self.assertTrue(self.ruta.read_bytes().startswith(codecs.BOM_UTF8))
+        contenido = self.leer()
+        self.assertEqual({len(fila) for fila in contenido}, {len(ENCABEZADO_CSV)})
+        self.assertIn("ejecución", contenido[0])
+        self.assertEqual({fila[2] for fila in contenido[1:]}, {"Sagrado Corazón"})
+        self.assertIn("camión", {fila[6] for fila in contenido[1:]})
 
 
 VERDE, AMARILLO, ROJO = EstadoSemaforo.VERDE, EstadoSemaforo.AMARILLO, EstadoSemaforo.ROJO
