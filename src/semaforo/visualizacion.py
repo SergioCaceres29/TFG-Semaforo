@@ -94,6 +94,9 @@ def _reducir(cuadro: np.ndarray, ancho_max: int, alto_max: int) -> tuple[np.ndar
     alto, ancho = cuadro.shape[:2]
     escala = min(ancho_max / ancho, alto_max / alto)
     tamano = (max(1, round(ancho * escala)), max(1, round(alto * escala)))
+    factor = int(1 / escala)
+    if factor >= 2:  # RNF-03: INTER_AREA con factor entero es ~3 × más rápido y da casi la misma imagen
+        cuadro = cv2.resize(cuadro, None, fx=1 / factor, fy=1 / factor, interpolation=cv2.INTER_AREA)
     return cv2.resize(cuadro, tamano, interpolation=cv2.INTER_AREA), escala
 
 

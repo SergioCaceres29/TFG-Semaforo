@@ -27,6 +27,6 @@ datos/exportaciones/  CSV (RF-14)
 docs/specs/      requisitos.md y diseno.md
 .claude/rules/   reglas de la IA por módulo (decisión, persistencia, pruebas)
 notebooks/       entrenamiento_colab.ipynb
-herramientas/    scripts auxiliares (verificar modelo, extraer cuadros, dividir dataset)
+herramientas/    scripts auxiliares (verificar modelo, medir tiempo y RAM del análisis: medir_rendimiento.py)
 tests/datos/     mp4 corto, mp4 corrupto y .avi para las pruebas
 ```
