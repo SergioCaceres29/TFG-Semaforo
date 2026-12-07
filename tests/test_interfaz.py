@@ -25,7 +25,7 @@ from semaforo.nucleo import PARAMETROS_INICIALES, GestorEjecucion, comparar_plan
 from semaforo.modelos import POSICIONES_CARRIL, EstadoEjecucion, EstadoSemaforo, TipoPlan
 from semaforo.persistencia import RepositorioSQLite
 from tests.fabrica_videos import CUADROS_PRUEBA, FPS_PRUEBA, crear_corrupto, crear_mp4
-from tests.test_nucleo import ZONA_COMPLETA, DetectorFalso
+from tests.test_nucleo import PARAMETROS_ANALISIS, ZONA_COMPLETA, DetectorFalso
 
 
 class TestPresentacion(unittest.TestCase):
@@ -396,6 +396,66 @@ class TestDemostracionVentana(VentanaConVideos):
         self.assertEqual(list(estados.values()).count(EstadoSemaforo.VERDE.value), 1)
         self.assertEqual(estados[1], EstadoSemaforo.VERDE.value)  # regla 3: el carril 1 arranca en verde
         self.ventana.detener_demo()
+
+
+class TestResultadosVentana(VentanaConVideos):
+    """CU-03, RF-13 (CP-13): vista Resultados sobre las ejecuciones que deja el análisis con el detector simulado."""
+
+    def setUp(self):
+        """Intervalo de 1 s (PARAMETROS_ANALISIS): con el de 10 s el video sintético no cierra ningún intervalo."""
+        super().setUp()
+        for campo, entrada in self.ventana.campos_parametros.items():
+            entrada.delete(0, "end")
+            entrada.insert(0, str(getattr(PARAMETROS_ANALISIS, campo)))
+        self.ventana.guardar_parametros()
+        self.assertEqual(self.ventana.parametros, PARAMETROS_ANALISIS)
+
+    def analizar(self) -> None:
+        self.ventana.boton_analizar.invoke()
+        self.terminar_analisis()
+
+    def filas(self, tabla) -> list[tuple[str, ...]]:
+        return [tuple(str(v) for v in tabla.item(iid, "values")) for iid in tabla.get_children()]
+
+    def test_cp13_sin_ejecuciones_no_muestra_nada(self):
+        """CU-03: con la base vacía la vista abre sin errores y sin filas."""
+        self.ventana.mostrar_vista("resultados")
+        self.assertEqual(self.ventana.tabla_ejecuciones.get_children(), ())
+        self.assertIsNone(self.ventana.ejecucion_resultados)
+        self.assertEqual(self.ventana.textos_resultado["estado"].cget("text"), "—")
+
+    def test_cp13_muestra_parametros_videos_conteos_y_eventos(self):
+        """RF-13: parámetros, modelo y los tres videos con su carril; HU-08: conteos; RF-12: eventos de fase."""
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("resultados")
+        self.assertEqual(self.ventana.ejecucion_resultados, self.ventana.id_ejecucion)
+        textos = {campo: etiqueta.cget("text") for campo, etiqueta in self.ventana.textos_resultado.items()}
+        self.assertEqual(textos["estado"], "Finalizada")
+        self.assertEqual(textos["video_2"], "carril2.mp4")
+        self.assertEqual(textos["verde_max"], str(PARAMETROS_ANALISIS.verde_max))
+        self.assertEqual(textos["umbral_confianza"], str(PARAMETROS_ANALISIS.umbral_confianza))
+        conteos = self.filas(self.ventana.tabla_conteos)
+        self.assertEqual({fila[1] for fila in conteos}, {"1", "2", "3"})
+        carril_2 = next(fila for fila in conteos if fila[1] == "2")
+        self.assertEqual((carril_2[2], carril_2[-1]), ("1", "2"))  # DetectorFalso: 1 auto, demanda 2
+        planes = {fila[0] for fila in self.filas(self.ventana.tabla_eventos)}
+        self.assertEqual(planes, {"Recomendado", "Fijo"})
+
+    def test_cp13_la_mas_reciente_primero_y_se_puede_elegir_otra(self):
+        """CU-03: re-analizar crea otra ejecución (HU-08 CA-03); se muestra la última y se puede elegir la anterior."""
+        self.trazar_zonas()
+        self.analizar()
+        primera = self.ventana.id_ejecucion
+        self.analizar()
+        segunda = self.ventana.id_ejecucion
+        self.ventana.mostrar_vista("resultados")
+        self.assertEqual(self.ventana.tabla_ejecuciones.get_children(), (str(segunda), str(primera)))
+        self.assertEqual(self.ventana.ejecucion_resultados, segunda)
+        self.ventana.seleccionar_ejecucion(primera)
+        self.assertEqual(self.ventana._id_detalle, primera)
+        self.ventana.actualizar_resultados()
+        self.assertEqual(self.ventana.ejecucion_resultados, primera)  # al actualizar se conserva la elegida
 
 
 if __name__ == "__main__":

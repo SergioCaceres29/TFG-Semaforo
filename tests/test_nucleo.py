@@ -34,7 +34,9 @@ from semaforo.nucleo import (
     cargar_video,
     comparar_planes,
     crear_gestor_zonas,
+    detalle_ejecucion,
     generar_planes,
+    listar_ejecuciones,
     validar_videos_carriles,
 )
 from semaforo.persistencia import RepositorioSQLite
@@ -369,6 +371,37 @@ class TestGestorEjecucion(unittest.TestCase):
         self.assertEqual({m.duracion for m in metricas.values()}, {int(CUADROS_PRUEBA / FPS_PRUEBA)})
         for m in metricas.values():
             self.assertEqual(set(m.verde_sin_demanda), set(POSICIONES_CARRIL))
+
+    def test_cp13_detalle_de_la_ejecucion_para_resultados(self):
+        """CU-03, RF-13: parámetros, videos, conteos por intervalo y carril (3 clases por fila) y ambos planes."""
+        gestor, _ = self.analizar()
+        self.assertEqual([r.id_ejecucion for r in listar_ejecuciones(self.ruta_base)], [gestor.id_ejecucion])
+        detalle = detalle_ejecucion(gestor.id_ejecucion, self.ruta_base)
+        self.assertIs(detalle.resumen.estado, EstadoEjecucion.FINALIZADA)
+        self.assertEqual(detalle.resumen.parametros, PARAMETROS_ANALISIS)
+        self.assertEqual(set(detalle.resumen.videos), set(POSICIONES_CARRIL))
+        conteos = self.consultar(lambda repo: repo.consultar_conteos(gestor.id_ejecucion))
+        self.assertEqual(len(detalle.conteos) * len(Clase), len(conteos))
+        self.assertEqual({posicion for _, _, posicion, _ in detalle.conteos}, set(POSICIONES_CARRIL))
+        inicio, fin, _, cantidades = detalle.conteos[0]
+        self.assertEqual((inicio, fin), (0.0, PARAMETROS_ANALISIS.intervalo_seg))
+        self.assertEqual(set(cantidades), set(Clase))
+        self.assertTrue(all(detalle.planes[tipo] for tipo in TipoPlan))
+
+    def test_cp13_detalle_de_una_ejecucion_abortada_sin_conteos(self):
+        """CU-03: una ejecución sin conteos ni planes se muestra igual, con las listas vacías."""
+        videos = {p: carril.id_video for p, carril in self.carriles.items()}
+
+        def abortar(repo):
+            id_ejecucion = repo.insertar_ejecucion(PARAMETROS, videos, VERSION_MODELO)
+            repo.actualizar_estado_ejecucion(id_ejecucion, EstadoEjecucion.ABORTADA)
+            return id_ejecucion
+        detalle = detalle_ejecucion(self.consultar(abortar), self.ruta_base)
+        self.assertIs(detalle.resumen.estado, EstadoEjecucion.ABORTADA)
+        self.assertEqual(detalle.conteos, ())
+        self.assertEqual(detalle.planes, {tipo: [] for tipo in TipoPlan})
+        with self.assertRaises(ErrorConfiguracion):
+            detalle_ejecucion(999, self.ruta_base)
 
     def test_cp19_detecta_cada_20_cuadros_y_siempre_en_el_de_cierre(self):
         """RNF-03 (02/12/2026): se detecta 1 de cada DETECTAR_CADA_CUADROS cuadros y siempre el cuadro de cierre;

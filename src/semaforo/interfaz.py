@@ -45,6 +45,7 @@ from semaforo.nucleo import (
     RUTA_BASE_DATOS,
     VELOCIDADES_DEMOSTRACION,
     CarrilAnalisis,
+    DetalleEjecucion,
     GestorDemostracion,
     GestorEjecucion,
     GestorZonas,
@@ -54,6 +55,8 @@ from semaforo.nucleo import (
     comparar_planes,
     configurar_parametros,
     crear_gestor_zonas,
+    detalle_ejecucion,
+    listar_ejecuciones,
     validar_videos_carriles,
     vista_previa,
 )
@@ -132,6 +135,29 @@ DEMO_TICK_MS = 100
 ETIQUETA_PLAN = {TipoPlan.RECOMENDADO: "Recomendado", TipoPlan.FIJO: "Fijo"}
 METRICAS_COMPARACION = (("verde", "Verde sin demanda (s)"), ("espera", "Espera acumulada (veh·s)"))
 FILA_TOTAL = "total"
+
+ETIQUETA_ESTADO_EJECUCION = {
+    EstadoEjecucion.CREADA: "Creada",
+    EstadoEjecucion.EN_EJECUCION: "En ejecución",
+    EstadoEjecucion.FINALIZADA: "Finalizada",
+    EstadoEjecucion.ABORTADA: "Abortada",
+}
+Columnas = tuple[tuple[str, str, int], ...]
+"""Columnas de una tabla de Resultados: (clave, título, ancho en píxeles a 96 ppp)."""
+COLUMNAS_EJECUCIONES: Columnas = (
+    ("id", "N.º", 50), ("fecha", "Fecha y hora", 150), ("estado", "Estado", 100),
+    *((f"carril{p}", f"Video carril {p}", 170) for p in POSICIONES_CARRIL), ("modelo", "Modelo", 90),
+)
+COLUMNAS_CONTEOS: Columnas = (
+    ("intervalo", "Intervalo (s del video)", 150), ("carril", "Carril", 60),
+    *((clase.descripcion, ETIQUETA_CLASE[clase], 80) for clase in Clase), ("demanda", "Demanda", 80),
+)
+COLUMNAS_EVENTOS: Columnas = (
+    ("plan", "Plan", 110), ("inicio", "Inicio (s de simulación)", 150), ("carril", "Carril", 60),
+    ("estado", "Estado", 90), ("duracion", "Duración (s)", 90), ("demanda", "Demanda asociada", 120),
+)
+FILAS_TABLA_EJECUCIONES = 5
+FILAS_TABLA_DETALLE = 10
 
 
 @dataclass(frozen=True)
@@ -699,6 +725,19 @@ class InterfazPrincipal(tk.Tk):
                          background=COLOR_ACENTO, bordercolor=COLOR_SUPERFICIE,
                          lightcolor=COLOR_ACENTO, darkcolor=COLOR_ACENTO,
                          thickness=round(6 * self.escala))
+        estilo.configure("Semaforo.Treeview", background=COLOR_TARJETA, fieldbackground=COLOR_TARJETA,
+                         foreground=COLOR_TEXTO, bordercolor=COLOR_SUPERFICIE, font=(FUENTE, 9),
+                         rowheight=round(24 * self.escala))
+        estilo.map("Semaforo.Treeview", background=[("selected", COLOR_ACENTO)],
+                   foreground=[("selected", COLOR_TEXTO)])
+        estilo.configure("Semaforo.Treeview.Heading", background=COLOR_SUPERFICIE, foreground=COLOR_TEXTO,
+                         bordercolor=COLOR_SUPERFICIE, relief="flat", font=(FUENTE, 9, "bold"))
+        estilo.map("Semaforo.Treeview.Heading", background=[("active", COLOR_SUPERFICIE_HOVER)])
+        estilo.configure("Semaforo.TNotebook", background=COLOR_FONDO, borderwidth=0)
+        estilo.configure("Semaforo.TNotebook.Tab", background=COLOR_SUPERFICIE, foreground=COLOR_TEXTO_SUAVE,
+                         padding=(14, 6), font=(FUENTE, 9))
+        estilo.map("Semaforo.TNotebook.Tab", background=[("selected", COLOR_TARJETA)],
+                   foreground=[("selected", COLOR_TEXTO)])
 
     def _crear_barra_lateral(self) -> None:
         barra = tk.Frame(self, bg=COLOR_BARRA, width=round(ANCHO_BARRA_LATERAL * self.escala))
@@ -749,6 +788,7 @@ class InterfazPrincipal(tk.Tk):
         self._vistas: dict[str, tk.Frame] = {
             "panel": self._crear_vista_panel(apilado),
             "parametros": self._crear_vista_parametros(apilado),
+            "resultados": self._crear_vista_resultados(apilado),
         }
         for modulo in MODULOS:
             if modulo.clave not in self._vistas:
@@ -899,6 +939,126 @@ class InterfazPrincipal(tk.Tk):
             entrada.delete(0, "end")
             entrada.insert(0, str(getattr(parametros, campo)))
 
+    def _crear_vista_resultados(self, padre: tk.Frame) -> tk.Frame:
+        """CU-03: ejecuciones guardadas y, de la elegida, parámetros y videos (RF-13), conteos (HU-08) y eventos de
+        fase de ambos planes (RF-12). Solo lectura."""
+        vista = tk.Frame(padre, bg=COLOR_FONDO)
+        vista.columnconfigure(1, weight=1)
+        vista.rowconfigure(1, weight=1)
+        lista = tk.Frame(vista, bg=COLOR_TARJETA, padx=16, pady=12)
+        lista.grid(row=0, column=0, columnspan=2, sticky="ew")
+        encabezado = tk.Frame(lista, bg=COLOR_TARJETA)
+        encabezado.pack(fill="x", pady=(0, 8))
+        tk.Label(encabezado, text="Ejecuciones guardadas", font=(FUENTE, 11, "bold"), bg=COLOR_TARJETA,
+                 fg=COLOR_TEXTO).pack(side="left")
+        tk.Label(encabezado, text="elegí una para ver lo registrado · la más reciente primero", font=(FUENTE, 8),
+                 bg=COLOR_TARJETA, fg=COLOR_TEXTO_SUAVE).pack(side="left", padx=12)
+        BotonPlano(encabezado, "⟳  Actualizar", self.actualizar_resultados).pack(side="right")
+        self.tabla_ejecuciones = self._crear_tabla(lista, COLUMNAS_EJECUCIONES, FILAS_TABLA_EJECUCIONES)
+        self.tabla_ejecuciones.bind("<<TreeviewSelect>>", lambda _evento: self._mostrar_detalle_seleccionado())
+
+        tarjeta = tk.Frame(vista, bg=COLOR_TARJETA, padx=20, pady=14)
+        tarjeta.grid(row=1, column=0, sticky="nsw", pady=(12, 0), padx=(0, 12))
+        tk.Label(tarjeta, text="Parámetros de la ejecución", font=(FUENTE, 11, "bold"), bg=COLOR_TARJETA,
+                 fg=COLOR_TEXTO).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        filas = [("fecha_hora", "Fecha y hora"), ("estado", "Estado"), ("version_modelo", "Versión del modelo"),
+                 *((f"video_{p}", f"Video carril {p}") for p in POSICIONES_CARRIL), *ETIQUETAS_PARAMETROS.items()]
+        self.textos_resultado: dict[str, tk.Label] = {}
+        for fila, (campo, etiqueta) in enumerate(filas, start=1):
+            tk.Label(tarjeta, text=etiqueta, font=(FUENTE, 9), bg=COLOR_TARJETA,
+                     fg=COLOR_TEXTO_SUAVE).grid(row=fila, column=0, sticky="w", pady=2, padx=(0, 16))
+            valor = tk.Label(tarjeta, text="—", font=(FUENTE, 9, "bold"), bg=COLOR_TARJETA, fg=COLOR_TEXTO)
+            valor.grid(row=fila, column=1, sticky="w", pady=2)
+            self.textos_resultado[campo] = valor
+
+        cuaderno = ttk.Notebook(vista, style="Semaforo.TNotebook")
+        cuaderno.grid(row=1, column=1, sticky="nsew", pady=(12, 0))
+        tablas = []
+        for titulo, columnas in (("Conteos por intervalo", COLUMNAS_CONTEOS), ("Eventos de fase", COLUMNAS_EVENTOS)):
+            marco = tk.Frame(cuaderno, bg=COLOR_TARJETA, padx=8, pady=8)
+            tablas.append(self._crear_tabla(marco, columnas, FILAS_TABLA_DETALLE))
+            cuaderno.add(marco, text=titulo)
+        self.tabla_conteos, self.tabla_eventos = tablas
+        self._id_detalle: int | None = None
+        return vista
+
+    def _crear_tabla(self, padre: tk.Frame, columnas: Columnas, filas: int) -> ttk.Treeview:
+        marco = tk.Frame(padre, bg=COLOR_TARJETA)
+        marco.pack(fill="both", expand=True)
+        tabla = ttk.Treeview(marco, columns=[clave for clave, _, _ in columnas], show="headings", height=filas,
+                             style="Semaforo.Treeview", selectmode="browse")
+        for clave, titulo, ancho in columnas:
+            tabla.heading(clave, text=titulo)
+            tabla.column(clave, width=round(ancho * self.escala), anchor="center")
+        barra = ttk.Scrollbar(marco, orient="vertical", command=tabla.yview)
+        tabla.configure(yscrollcommand=barra.set)
+        tabla.pack(side="left", fill="both", expand=True)
+        barra.pack(side="right", fill="y")
+        return tabla
+
+    @property
+    def ejecucion_resultados(self) -> int | None:
+        """CU-03: ejecución elegida en la vista Resultados (None si no hay ninguna)."""
+        seleccion = self.tabla_ejecuciones.selection()
+        return int(seleccion[0]) if seleccion else None
+
+    def actualizar_resultados(self) -> None:
+        """CU-03, RF-13: vuelve a leer las ejecuciones guardadas; conserva la elegida si sigue existiendo."""
+        elegida = self.ejecucion_resultados
+        resumenes = listar_ejecuciones(self._ruta_base)
+        self.tabla_ejecuciones.delete(*self.tabla_ejecuciones.get_children())
+        for resumen in resumenes:
+            self.tabla_ejecuciones.insert("", "end", iid=str(resumen.id_ejecucion), values=(
+                resumen.id_ejecucion, resumen.fecha_hora.replace("T", " "), ETIQUETA_ESTADO_EJECUCION[resumen.estado],
+                *(resumen.videos.get(p, "—") for p in POSICIONES_CARRIL), resumen.version_modelo))
+        self._mostrar_detalle(None)
+        ids = [resumen.id_ejecucion for resumen in resumenes]
+        if ids:
+            self.seleccionar_ejecucion(elegida if elegida in ids else ids[0])
+
+    def seleccionar_ejecucion(self, id_ejecucion: int) -> None:
+        """CU-03: elige una ejecución de la lista y muestra lo registrado."""
+        iid = str(id_ejecucion)
+        self.tabla_ejecuciones.selection_set(iid)
+        self.tabla_ejecuciones.see(iid)
+        self._mostrar_detalle_seleccionado()
+
+    def _mostrar_detalle_seleccionado(self) -> None:
+        id_ejecucion = self.ejecucion_resultados
+        if id_ejecucion is None or id_ejecucion == self._id_detalle:
+            return  # <<TreeviewSelect>> llega también después de seleccionar desde el código: no se relee
+        try:
+            detalle = detalle_ejecucion(id_ejecucion, self._ruta_base)
+        except ErrorConfiguracion as error:
+            registro.warning("%s", error)
+            messagebox.showerror("Resultados", str(error))
+            return
+        self._mostrar_detalle(detalle)
+
+    def _mostrar_detalle(self, detalle: DetalleEjecucion | None) -> None:
+        self._id_detalle = None if detalle is None else detalle.resumen.id_ejecucion
+        for tabla in (self.tabla_conteos, self.tabla_eventos):
+            tabla.delete(*tabla.get_children())
+        if detalle is None:
+            for etiqueta in self.textos_resultado.values():
+                etiqueta.configure(text="—")
+            return
+        resumen = detalle.resumen
+        valores = {"fecha_hora": resumen.fecha_hora.replace("T", " "),
+                   "estado": ETIQUETA_ESTADO_EJECUCION[resumen.estado], "version_modelo": resumen.version_modelo,
+                   **{f"video_{p}": resumen.videos.get(p, "—") for p in POSICIONES_CARRIL},
+                   **{campo: str(getattr(resumen.parametros, campo)) for campo in ETIQUETAS_PARAMETROS}}
+        for campo, etiqueta in self.textos_resultado.items():
+            etiqueta.configure(text=valores[campo])
+        for inicio, fin, posicion, cantidades in detalle.conteos:
+            self.tabla_conteos.insert("", "end", values=(
+                f"{inicio:g} – {fin:g}", posicion, *(cantidades[clase] for clase in Clase), sum(cantidades.values())))
+        for tipo, eventos in detalle.planes.items():
+            for evento in eventos:
+                self.tabla_eventos.insert("", "end", values=(
+                    ETIQUETA_PLAN[tipo], evento.marca_tiempo, evento.posicion, evento.estado.value.capitalize(),
+                    evento.duracion, evento.demanda_asociada))
+
     def _crear_vista_pendiente(self, padre: tk.Frame, modulo: Modulo) -> tk.Frame:
         vista = tk.Frame(padre, bg=COLOR_FONDO)
         tarjeta = tk.Frame(vista, bg=COLOR_TARJETA, padx=28, pady=24)
@@ -916,6 +1076,8 @@ class InterfazPrincipal(tk.Tk):
     def mostrar_vista(self, clave: str) -> None:
         """Muestra el módulo elegido en la barra lateral."""
         self._vista_actual = clave
+        if clave == "resultados":
+            self.actualizar_resultados()  # CU-03: siempre lo último guardado (p. ej. tras un análisis)
         self._vistas[clave].tkraise()
         titulos = {m.clave: m.titulo for m in MODULOS}
         self._titulo_vista.configure(text=titulos[clave])

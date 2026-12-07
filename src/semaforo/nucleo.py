@@ -44,6 +44,7 @@ from semaforo.modelos import (
     ProgresoEjecucion,
     RegistroConteo,
     ResultadoAnalisis,
+    ResumenEjecucion,
     TipoPlan,
     Zona,
     valor_en_instante,
@@ -200,6 +201,49 @@ def comparar_planes(id_ejecucion: int, ruta_base: Path | str = RUTA_BASE_DATOS) 
     finally:
         repositorio.cerrar()
     return ValidadorResultados.calcular_comparacion_planes(planes, demanda)
+
+
+FilaConteo = tuple[float, float, int, dict[Clase, int]]
+"""CU-03: (intervalo_inicio, intervalo_fin, posición del carril, cantidad por clase), en segundos del video."""
+
+
+@dataclass(frozen=True)
+class DetalleEjecucion:
+    """CU-03, HU-08, RF-12, RF-13: lo guardado de una ejecución para la vista Resultados."""
+
+    resumen: ResumenEjecucion
+    conteos: tuple[FilaConteo, ...]
+    planes: dict[TipoPlan, list[EventoFase]]
+
+
+def listar_ejecuciones(ruta_base: Path | str = RUTA_BASE_DATOS) -> list[ResumenEjecucion]:
+    """RF-13, CU-03: ejecuciones guardadas, de la más reciente a la más antigua (solo lectura)."""
+    repositorio = RepositorioSQLite(ruta_base)
+    try:
+        return repositorio.consultar_ejecuciones()
+    finally:
+        repositorio.cerrar()
+
+
+def detalle_ejecucion(id_ejecucion: int, ruta_base: Path | str = RUTA_BASE_DATOS) -> DetalleEjecucion:
+    """CU-03: parámetros (RF-13), conteos por intervalo y carril (HU-08) y eventos de ambos planes (RF-12).
+
+    Solo lectura. Una ejecución abortada puede no tener conteos ni planes: se devuelven vacíos.
+    """
+    repositorio = RepositorioSQLite(ruta_base)
+    try:
+        resumen = repositorio.consultar_ejecucion(id_ejecucion)
+        conteos = repositorio.consultar_conteos(id_ejecucion)
+        posicion_por_zona = _posicion_por_zona(repositorio, id_ejecucion) if conteos else {}
+        planes = {tipo: repositorio.consultar_plan(id_ejecucion, tipo) for tipo in TipoPlan}
+    finally:
+        repositorio.cerrar()
+    filas: dict[tuple[float, float, int], dict[Clase, int]] = {}
+    for conteo in conteos:
+        clave = (conteo.intervalo_inicio, conteo.intervalo_fin, posicion_por_zona[conteo.id_zona])
+        filas.setdefault(clave, ocupacion_vacia())[conteo.clase] = conteo.cantidad
+    return DetalleEjecucion(resumen, tuple((*clave, cantidades) for clave, cantidades in sorted(filas.items())),
+                            planes)
 
 
 VELOCIDADES_DEMOSTRACION = (1, 2)

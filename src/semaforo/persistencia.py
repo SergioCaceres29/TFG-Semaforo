@@ -1,6 +1,7 @@
 """Persistencia (HU-08, RF-03, RF-11..14): único módulo con acceso a SQLite.
 
-Cubre videos y zonas virtuales (HU-02), ejecuciones y conteos (HU-08) y eventos de fase de los planes (RF-12).
+Cubre videos y zonas virtuales (HU-02), ejecuciones y conteos (HU-08), eventos de fase de los planes (RF-12) y
+la consulta de lo guardado de cada ejecución (RF-13).
 `conteo` y `evento_fase` son de solo inserción (RNF-09); los triggers del esquema lo garantizan.
 """
 
@@ -24,6 +25,7 @@ from semaforo.modelos import (
     MetadatosVideo,
     Parametros,
     RegistroConteo,
+    ResumenEjecucion,
     TipoPlan,
     Zona,
 )
@@ -125,6 +127,34 @@ class RepositorioSQLite:
         fila = self._conexion.execute("SELECT estado FROM ejecucion WHERE id_ejecucion = ?",
                                       (id_ejecucion,)).fetchone()
         return EstadoEjecucion(fila[0])
+
+    def consultar_ejecuciones(self) -> list[ResumenEjecucion]:
+        """RF-13, CU-03: ejecuciones guardadas, de la más reciente a la más antigua, con parámetros y videos."""
+        return self._resumenes(None)
+
+    def consultar_ejecucion(self, id_ejecucion: int) -> ResumenEjecucion:
+        """RF-13 (CP-13): parámetros, versión del modelo, estado y videos de una ejecución."""
+        resumenes = self._resumenes(id_ejecucion)
+        if not resumenes:
+            raise ErrorConfiguracion(f"No existe la ejecución {id_ejecucion}.")
+        return resumenes[0]
+
+    def _resumenes(self, id_ejecucion: int | None) -> list[ResumenEjecucion]:
+        """Una ejecución, o todas si `id_ejecucion` es None (`? IS NULL` evita armar la consulta con texto)."""
+        filas = self._conexion.execute(
+            "SELECT id_ejecucion, fecha_hora, version_modelo, umbral_demanda, umbral_confianza, intervalo_seg,"
+            " verde_min, verde_max, amarillo, estado FROM ejecucion"
+            " WHERE ? IS NULL OR id_ejecucion = ? ORDER BY id_ejecucion DESC",
+            (id_ejecucion, id_ejecucion)).fetchall()
+        videos: dict[int, dict[int, str]] = {}
+        for id_fila, posicion, nombre in self._conexion.execute(
+                "SELECT ev.id_ejecucion, ev.posicion, v.nombre_archivo FROM ejecucion_video ev"
+                " JOIN video v ON v.id_video = ev.id_video"
+                " WHERE ? IS NULL OR ev.id_ejecucion = ? ORDER BY ev.posicion", (id_ejecucion, id_ejecucion)):
+            videos.setdefault(id_fila, {})[posicion] = nombre
+        return [ResumenEjecucion(id_fila, fecha_hora, version, Parametros(*valores), EstadoEjecucion(estado),
+                                 videos.get(id_fila, {}))
+                for id_fila, fecha_hora, version, *valores, estado in filas]
 
     def insertar_conteo(self, id_ejecucion: int, id_zona: int, conteo: Mapping[Clase, int],
                         intervalo_inicio: float, intervalo_fin: float) -> None:

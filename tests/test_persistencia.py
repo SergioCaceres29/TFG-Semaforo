@@ -206,6 +206,31 @@ class TestRegistroConteos(unittest.TestCase):
             " ORDER BY posicion", (id_ejecucion,)).fetchall()
         self.assertEqual(dict(posiciones), self.videos)
 
+    def test_cp13_consulta_parametros_modelo_estado_y_videos(self):
+        """RF-13 (CP-13): lo guardado de la ejecución se puede consultar: parámetros, modelo, estado y videos."""
+        id_ejecucion = self.nueva_ejecucion()
+        self.repo.actualizar_estado_ejecucion(id_ejecucion, EstadoEjecucion.ABORTADA)
+        resumen = self.repo.consultar_ejecucion(id_ejecucion)
+        self.assertEqual(resumen.id_ejecucion, id_ejecucion)
+        self.assertEqual(resumen.parametros, PARAMETROS)
+        self.assertEqual(resumen.version_modelo, VERSION_MODELO)
+        self.assertIs(resumen.estado, EstadoEjecucion.ABORTADA)
+        self.assertEqual(resumen.videos, {p: f"carril{p}.mp4" for p in (1, 2, 3)})
+        self.assertTrue(resumen.fecha_hora)
+
+    def test_cp13_lista_de_la_mas_reciente_a_la_mas_antigua(self):
+        """RF-13, CU-03: todas las ejecuciones guardadas, cada una con sus tres videos."""
+        primera, segunda = self.nueva_ejecucion(), self.nueva_ejecucion()
+        resumenes = self.repo.consultar_ejecuciones()
+        self.assertEqual([r.id_ejecucion for r in resumenes], [segunda, primera])
+        self.assertTrue(all(len(r.videos) == 3 for r in resumenes))
+
+    def test_cp13_sin_ejecuciones_y_ejecucion_inexistente(self):
+        """CU-03: base sin ejecuciones → lista vacía; una ejecución que no existe es un error controlado."""
+        self.assertEqual(self.repo.consultar_ejecuciones(), [])
+        with self.assertRaises(ErrorConfiguracion):
+            self.repo.consultar_ejecucion(99)
+
     def test_ejecucion_requiere_los_tres_videos(self):
         """RN-01: una ejecución procesa siempre los tres carriles."""
         with self.assertRaises(ErrorConfiguracion):

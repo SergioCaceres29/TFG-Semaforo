@@ -122,6 +122,21 @@ class Parametros:
 
 
 @dataclass(frozen=True)
+class ResumenEjecucion:
+    """RF-13 (CP-13): lo que se guardó de una ejecución: fecha, versión del modelo, parámetros, estado y videos.
+
+    `videos` asocia cada posición de carril (1, 2, 3) con el nombre de archivo de su video.
+    """
+
+    id_ejecucion: int
+    fecha_hora: str
+    version_modelo: str
+    parametros: Parametros
+    estado: EstadoEjecucion
+    videos: dict[int, str]
+
+
+@dataclass(frozen=True)
 class RegistroConteo:
     """RF-11, RN-03: ocupación de una zona y clase en el cuadro de cierre de un intervalo.
 
