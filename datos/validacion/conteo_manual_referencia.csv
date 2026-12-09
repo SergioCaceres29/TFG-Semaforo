@@ -1,0 +1,10 @@
+﻿ejecución;carril;nombre del carril;video;intervalo inicio (s del video);intervalo fin (s del video);clase;cantidad
+;1;Carril 1;VIDEO CARRIL 1.mp4;0;10;auto;13
+;1;Carril 1;VIDEO CARRIL 1.mp4;0;10;moto;7
+;1;Carril 1;VIDEO CARRIL 1.mp4;0;10;camión;0
+;2;Carril 2;VIDEO CARRIL 2.mp4;0;10;auto;9
+;2;Carril 2;VIDEO CARRIL 2.mp4;0;10;moto;2
+;2;Carril 2;VIDEO CARRIL 2.mp4;0;10;camión;0
+;3;Carril 3;VIDEO CARRIL 3.mp4;0;10;auto;7
+;3;Carril 3;VIDEO CARRIL 3.mp4;0;10;moto;2
+;3;Carril 3;VIDEO CARRIL 3.mp4;0;10;camión;1

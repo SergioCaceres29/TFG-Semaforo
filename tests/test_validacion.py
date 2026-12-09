@@ -197,6 +197,19 @@ class TestCargaConteoManual(unittest.TestCase):
         with self.assertRaises(ErrorConfiguracion):
             ValidadorResultados.cargar_conteo_manual(self.ruta)
 
+    def test_cp18_conteo_manual_de_referencia_se_carga(self):
+        """RNF-02 (CP-18): el conteo manual de referencia de los tres carriles tiene el formato de RF-15."""
+        ruta = Path(__file__).resolve().parent.parent / "datos" / "validacion" / "conteo_manual_referencia.csv"
+        registros = ValidadorResultados.cargar_conteo_manual(ruta)
+        totales = {}
+        for registro in registros:
+            self.assertEqual((registro.intervalo_inicio, registro.intervalo_fin), (0.0, 10.0))
+            totales[(registro.video, registro.clase)] = registro.cantidad
+        self.assertEqual(totales, {
+            ("VIDEO CARRIL 1.mp4", AUTO): 13, ("VIDEO CARRIL 1.mp4", MOTO): 7, ("VIDEO CARRIL 1.mp4", CAMION): 0,
+            ("VIDEO CARRIL 2.mp4", AUTO): 9, ("VIDEO CARRIL 2.mp4", MOTO): 2, ("VIDEO CARRIL 2.mp4", CAMION): 0,
+            ("VIDEO CARRIL 3.mp4", AUTO): 7, ("VIDEO CARRIL 3.mp4", MOTO): 2, ("VIDEO CARRIL 3.mp4", CAMION): 1})
+
     def test_cp23_validacion_solo_importa_modelos(self):
         """RNF-07: validacion.py no importa otros módulos del paquete, ni la base, ni la imagen."""
         importados = modulos_importados(semaforo.validacion)

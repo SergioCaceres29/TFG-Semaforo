@@ -130,12 +130,14 @@ class TestConsolidacionPorIntervalo(unittest.TestCase):
 
 
 class TestPrecisionDelConteo(unittest.TestCase):
-    @unittest.skip("Manual: requiere el conteo manual de referencia (QA) y RF-15; se mide al cierre")
+    @unittest.skip("Manual: necesita best.pt, los videos reales y las zonas con que se hizo el conteo manual")
     def test_cp18_ca04_precision_frente_al_conteo_manual(self):
         """HU-04 CA-04 / RNF-02: precisión ≥ 90 % frente al conteo manual en los videos de validación.
 
-        Procedimiento: contar a mano, en el cuadro de cierre de cada intervalo, los vehículos por clase dentro
-        de cada zona (mismo criterio que RN-03); cargarlo con RF-15 y comparar con los conteos de la ejecución.
+        Conteo manual de referencia: `datos/validacion/conteo_manual_referencia.csv` (vehículos por clase dentro de
+        cada zona en el cuadro de cierre del intervalo 0–10 s, mismo criterio que RN-03).
+        Procedimiento: en la app, cargar los tres videos, trazar las zonas con que se contó, analizar con los
+        parámetros iniciales (intervalo 10 s) y, en Validación, cargar ese CSV; la precisión total debe ser ≥ 90 %.
         """
 
 
