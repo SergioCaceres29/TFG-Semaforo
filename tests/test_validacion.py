@@ -1,12 +1,25 @@
-"""Pruebas de validacion.py: métricas de comparación de planes (RF-17, HU-09 CA-05 · CP-27).
+"""Pruebas de validacion.py: métricas de comparación de planes (RF-17, HU-09 CA-05 · CP-27) y métricas de validación
+del conteo frente al conteo manual (RF-15 · CP-15).
 
 Plan y demanda armados a mano para comparar con un cálculo manual segundo a segundo (diseno.md §4.1, reglas 1 y 6).
 """
 
+import csv
+import tempfile
 import unittest
+from pathlib import Path
 
 import semaforo.validacion
-from semaforo.modelos import EstadoSemaforo, EventoFase, MetricasPlan, TipoPlan
+from semaforo.modelos import (
+    ENCABEZADO_CSV,
+    Clase,
+    ErrorConfiguracion,
+    EstadoSemaforo,
+    EventoFase,
+    MetricasPlan,
+    RegistroConteoManual,
+    TipoPlan,
+)
 from semaforo.validacion import ValidadorResultados
 from tests.auditoria import modulos_importados
 
@@ -77,6 +90,112 @@ class TestComparacionPlanes(unittest.TestCase):
         rojo_tras_verde = plan(TipoPlan.FIJO, {1: [(V, 5), (R, 3)], 2: [(R, 8)], 3: [(R, 8)]})
         metricas = ValidadorResultados.calcular_metricas_plan(rojo_tras_verde, DEMANDA)
         self.assertEqual(metricas.espera_acumulada[1], 3 * 4)  # t_video congelado en 5 → demanda 4
+
+AUTO, MOTO, CAMION = Clase.AUTO, Clase.MOTO, Clase.CAMION
+
+
+def conteos(por_intervalo: dict[tuple[int, float, float], tuple[int, int, int]]) -> dict:
+    """{(carril, inicio, fin): (autos, motos, camiones)} → {(carril, inicio, fin, clase): cantidad}."""
+    return {(p, i, f, clase): n for (p, i, f), cantidades in por_intervalo.items()
+            for clase, n in zip((AUTO, MOTO, CAMION), cantidades)}
+
+
+AUTOMATICO = conteos({(1, 0.0, 10.0): (4, 1, 0), (1, 10.0, 20.0): (2, 0, 1), (2, 0.0, 10.0): (0, 0, 0),
+                      (2, 10.0, 20.0): (3, 0, 0), (3, 0.0, 10.0): (3, 0, 0), (3, 10.0, 20.0): (1, 0, 0)})
+MANUAL = conteos({(1, 0.0, 10.0): (5, 1, 0), (1, 10.0, 20.0): (2, 1, 1), (1, 20.0, 30.0): (3, 0, 0),
+                  (2, 0.0, 10.0): (2, 0, 0), (3, 0.0, 10.0): (2, 0, 0), (3, 10.0, 20.0): (2, 0, 0)})
+"""Cálculo manual (error = Σ por intervalo de |Ca − Cm|; el intervalo 20–30 del carril 1 no tiene conteo automático):
+carril 1 auto: Ca 4+2 = 6, Cm 5+2 = 7, error 1+0 = 1 → (1 − 1/7) × 100 = 85,71 %
+carril 1 moto: Ca 1, Cm 2, error 0+1 = 1 → 50 % · carril 1 camión: Ca 1, Cm 1, error 0 → 100 %
+carril 2 auto: Ca 0, Cm 2, error 2 → 0 % (el intervalo 10–20 del carril 2 no tiene conteo manual)
+carril 3 auto: Ca 3+1 = 4, Cm 2+2 = 4, error 1+1 = 2 → 50 % (las sumas coinciden, pero el error no se compensa)
+motos y camiones de los carriles 2 y 3: Cm = 0 → precisión no definida
+total: Ca 12, Cm 16, error 6 → (1 − 6/16) × 100 = 62,5 %"""
+
+
+class TestMetricasValidacion(unittest.TestCase):
+    def setUp(self):
+        self.resultado = ValidadorResultados.calcular_metricas(AUTOMATICO, MANUAL)
+        self.por_clave = {(m.posicion, m.clase): m for m in self.resultado.metricas}
+
+    def test_cp15_error_y_precision_por_carril_y_clase(self):
+        """RF-15: error = Σ|Ca − Cm| y precisión = (1 − error/ΣCm) × 100, como en el cálculo manual."""
+        esperado = {(1, AUTO): (6, 7, 1, 100 * 6 / 7), (1, MOTO): (1, 2, 1, 50.0), (1, CAMION): (1, 1, 0, 100.0),
+                    (2, AUTO): (0, 2, 2, 0.0), (3, AUTO): (4, 4, 2, 50.0)}
+        for clave, (automatico, manual, error, precision) in esperado.items():
+            metrica = self.por_clave[clave]
+            self.assertEqual((metrica.automatico, metrica.manual, metrica.error), (automatico, manual, error), clave)
+            self.assertAlmostEqual(metrica.precision, precision, places=6, msg=clave)
+
+    def test_cp15_sin_conteo_manual_la_precision_no_esta_definida(self):
+        """RF-15: con ΣCm = 0 la fórmula divide por cero: la precisión queda sin valor (no se inventa un 100 %)."""
+        self.assertIsNone(self.por_clave[(2, MOTO)].precision)
+        self.assertIsNone(self.por_clave[(3, CAMION)].precision)
+
+    def test_cp15_total_e_intervalos_comparados(self):
+        """RF-15 / RNF-02: total sobre todos los carriles y clases; solo cuentan los intervalos con ambos conteos."""
+        total = self.resultado.total
+        self.assertEqual((total.posicion, total.clase, total.automatico, total.manual, total.error),
+                         (None, None, 12, 16, 6))
+        self.assertAlmostEqual(total.precision, 62.5)
+        self.assertEqual((self.resultado.intervalos_comparados, self.resultado.intervalos_sin_par), (5, 1))
+        self.assertEqual(len(self.resultado.metricas), 3 * 3)  # tres carriles con conteo manual × tres clases
+
+
+class TestCargaConteoManual(unittest.TestCase):
+    """RF-15: el conteo manual se carga con el formato del CSV exportado (RF-14), editado en Excel."""
+
+    def setUp(self):
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        self.ruta = Path(carpeta.name) / "manual.csv"
+
+    def escribir(self, filas, encabezado=ENCABEZADO_CSV, codificacion="utf-8-sig") -> None:
+        with self.ruta.open("w", encoding=codificacion, newline="") as archivo:
+            escritor = csv.writer(archivo, delimiter=";")
+            escritor.writerow(encabezado)
+            escritor.writerows(filas)
+
+    def test_cp15_lee_el_formato_exportado(self):
+        """RF-15: video, intervalo (coma decimal), clase (con o sin tilde) y cantidad; el resto no se usa."""
+        self.escribir([["1", "1", "Ruta 14", "VIDEO CARRIL 1.mp4", "0", "10", "auto", "5"],
+                       ["1", "1", "Ruta 14", "VIDEO CARRIL 1.mp4", "10", "20,5", "camión", "2"],
+                       ["7", "2", "Otro nombre", "VIDEO CARRIL 2.mp4", "0", "10", "Camion", "0"]])
+        self.assertEqual(ValidadorResultados.cargar_conteo_manual(self.ruta), [
+            RegistroConteoManual("VIDEO CARRIL 1.mp4", AUTO, 5, 0.0, 10.0),
+            RegistroConteoManual("VIDEO CARRIL 1.mp4", CAMION, 2, 10.0, 20.5),
+            RegistroConteoManual("VIDEO CARRIL 2.mp4", CAMION, 0, 0.0, 10.0)])
+
+    def test_cp15_acepta_el_csv_guardado_por_excel_en_ansi(self):
+        """RNF-10: Excel en español guarda «CSV (delimitado por comas)» en Windows-1252; se lee igual."""
+        self.escribir([["1", "1", "Sagrado Corazón", "carril1.mp4", "0", "10", "camión", "3"]], codificacion="cp1252")
+        self.assertEqual(ValidadorResultados.cargar_conteo_manual(self.ruta),
+                         [RegistroConteoManual("carril1.mp4", CAMION, 3, 0.0, 10.0)])
+
+    def test_cp15_errores_con_la_fila_que_falla(self):
+        """RNF-05: columna faltante, clase fuera de RN-02, cantidad inválida o fila repetida → mensaje controlado."""
+        fila = ["1", "1", "Ruta 14", "carril1.mp4", "0", "10", "auto", "5"]
+        casos = {
+            "falta la columna": ([fila[:7]], ENCABEZADO_CSV[:7]),
+            "clase fuera de RN-02": ([[*fila[:6], "bicicleta", "1"]], ENCABEZADO_CSV),
+            "cantidad negativa": ([[*fila[:7], "-1"]], ENCABEZADO_CSV),
+            "cantidad vacía": ([[*fila[:7], ""]], ENCABEZADO_CSV),
+            "intervalo no numérico": ([[*fila[:4], "a", *fila[5:]]], ENCABEZADO_CSV),
+            "fila repetida": ([fila, fila], ENCABEZADO_CSV),
+        }
+        for caso, (filas, encabezado) in casos.items():
+            with self.subTest(caso):
+                self.escribir(filas, encabezado)
+                with self.assertRaises(ErrorConfiguracion):
+                    ValidadorResultados.cargar_conteo_manual(self.ruta)
+
+    def test_cp15_archivo_inexistente_o_vacio(self):
+        """RNF-05: sin archivo o sin filas de conteo → ErrorConfiguracion."""
+        with self.assertRaises(ErrorConfiguracion):
+            ValidadorResultados.cargar_conteo_manual(self.ruta)
+        self.escribir([])
+        with self.assertRaises(ErrorConfiguracion):
+            ValidadorResultados.cargar_conteo_manual(self.ruta)
 
     def test_cp23_validacion_solo_importa_modelos(self):
         """RNF-07: validacion.py no importa otros módulos del paquete, ni la base, ni la imagen."""

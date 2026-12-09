@@ -4,6 +4,7 @@ Las de presentación no abren ventana. Las demás crean la ventana oculta (se sa
 cargan mp4 sintéticos; el análisis usa un detector simulado y una base en un archivo temporal.
 """
 
+import csv
 import tempfile
 import threading
 import tkinter as tk
@@ -22,10 +23,10 @@ from semaforo.interfaz import (
     rectangulo_video,
 )
 from semaforo.nucleo import PARAMETROS_INICIALES, GestorEjecucion, comparar_planes, crear_gestor_zonas
-from semaforo.modelos import POSICIONES_CARRIL, EstadoEjecucion, EstadoSemaforo, TipoPlan
+from semaforo.modelos import POSICIONES_CARRIL, Clase, EstadoEjecucion, EstadoSemaforo, TipoPlan
 from semaforo.persistencia import RepositorioSQLite
 from tests.fabrica_videos import CUADROS_PRUEBA, FPS_PRUEBA, crear_corrupto, crear_mp4
-from tests.test_nucleo import ZONA_COMPLETA, DetectorFalso
+from tests.test_nucleo import PARAMETROS_ANALISIS, ZONA_COMPLETA, DetectorFalso
 
 
 class TestPresentacion(unittest.TestCase):
@@ -396,6 +397,130 @@ class TestDemostracionVentana(VentanaConVideos):
         self.assertEqual(list(estados.values()).count(EstadoSemaforo.VERDE.value), 1)
         self.assertEqual(estados[1], EstadoSemaforo.VERDE.value)  # regla 3: el carril 1 arranca en verde
         self.ventana.detener_demo()
+
+
+class TestResultadosVentana(VentanaConVideos):
+    """CU-03, RF-13 (CP-13): vista Resultados sobre las ejecuciones que deja el análisis con el detector simulado."""
+
+    def setUp(self):
+        """Intervalo de 1 s (PARAMETROS_ANALISIS): con el de 10 s el video sintético no cierra ningún intervalo."""
+        super().setUp()
+        for campo, entrada in self.ventana.campos_parametros.items():
+            entrada.delete(0, "end")
+            entrada.insert(0, str(getattr(PARAMETROS_ANALISIS, campo)))
+        self.ventana.guardar_parametros()
+        self.assertEqual(self.ventana.parametros, PARAMETROS_ANALISIS)
+
+    def analizar(self) -> None:
+        self.ventana.boton_analizar.invoke()
+        self.terminar_analisis()
+
+    def filas(self, tabla) -> list[tuple[str, ...]]:
+        return [tuple(str(v) for v in tabla.item(iid, "values")) for iid in tabla.get_children()]
+
+    def test_cp13_sin_ejecuciones_no_muestra_nada(self):
+        """CU-03: con la base vacía la vista abre sin errores y sin filas."""
+        self.ventana.mostrar_vista("resultados")
+        self.assertEqual(self.ventana.tabla_ejecuciones.get_children(), ())
+        self.assertIsNone(self.ventana.ejecucion_resultados)
+        self.assertEqual(self.ventana.textos_resultado["estado"].cget("text"), "—")
+
+    def test_cp13_muestra_parametros_videos_conteos_y_eventos(self):
+        """RF-13: parámetros, modelo y los tres videos con su carril; HU-08: conteos; RF-12: eventos de fase."""
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("resultados")
+        self.assertEqual(self.ventana.ejecucion_resultados, self.ventana.id_ejecucion)
+        textos = {campo: etiqueta.cget("text") for campo, etiqueta in self.ventana.textos_resultado.items()}
+        self.assertEqual(textos["estado"], "Finalizada")
+        self.assertEqual(textos["video_2"], "carril2.mp4")
+        self.assertEqual(textos["verde_max"], str(PARAMETROS_ANALISIS.verde_max))
+        self.assertEqual(textos["umbral_confianza"], str(PARAMETROS_ANALISIS.umbral_confianza))
+        conteos = self.filas(self.ventana.tabla_conteos)
+        self.assertEqual({fila[1] for fila in conteos}, {"1", "2", "3"})
+        carril_2 = next(fila for fila in conteos if fila[1] == "2")
+        self.assertEqual((carril_2[2], carril_2[-1]), ("1", "2"))  # DetectorFalso: 1 auto, demanda 2
+        planes = {fila[0] for fila in self.filas(self.ventana.tabla_eventos)}
+        self.assertEqual(planes, {"Recomendado", "Fijo"})
+
+    def test_cp13_la_mas_reciente_primero_y_se_puede_elegir_otra(self):
+        """CU-03: re-analizar crea otra ejecución (HU-08 CA-03); se muestra la última y se puede elegir la anterior."""
+        self.trazar_zonas()
+        self.analizar()
+        primera = self.ventana.id_ejecucion
+        self.analizar()
+        segunda = self.ventana.id_ejecucion
+        self.ventana.mostrar_vista("resultados")
+        self.assertEqual(self.ventana.tabla_ejecuciones.get_children(), (str(segunda), str(primera)))
+        self.assertEqual(self.ventana.ejecucion_resultados, segunda)
+        self.ventana.seleccionar_ejecucion(primera)
+        self.assertEqual(self.ventana._id_detalle, primera)
+        self.ventana.actualizar_resultados()
+        self.assertEqual(self.ventana.ejecucion_resultados, primera)  # al actualizar se conserva la elegida
+
+    def test_cp14_exporta_los_conteos_de_la_ejecucion_elegida(self):
+        """RF-14: Exportar CSV guarda los conteos de la ejecución elegida, uno por intervalo, carril y clase."""
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("resultados")
+        ruta = self.carpeta / "exportacion" / "conteos.csv"
+        self.ventana.exportar_csv(ruta)
+        with ruta.open(encoding="utf-8-sig", newline="") as archivo:
+            filas = list(csv.reader(archivo, delimiter=";"))
+        self.assertEqual(len(filas) - 1, len(self.filas(self.ventana.tabla_conteos)) * len(Clase))
+        self.assertEqual({fila[0] for fila in filas[1:]}, {str(self.ventana.id_ejecucion)})
+        self.assertEqual(self.showinfo.call_args.args[0], "Exportar CSV")  # el aviso anterior es el del análisis
+
+    def test_cp14_sin_ejecucion_elegida_avisa_y_no_escribe(self):
+        """RF-14: sin ejecuciones guardadas no se abre el diálogo ni se crea ningún archivo."""
+        self.ventana.mostrar_vista("resultados")
+        with mock.patch("semaforo.interfaz.filedialog.asksaveasfilename") as dialogo:
+            self.ventana.exportar_csv()
+        dialogo.assert_not_called()
+        self.showwarning.assert_called_once()
+
+    def test_cp15_valida_la_ejecucion_elegida_con_su_exportacion(self):
+        """RF-15: el CSV exportado, usado como conteo manual sin cambios, da error 0 en cada carril y clase."""
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("resultados")
+        ruta = self.carpeta / "manual.csv"
+        self.ventana.exportar_csv(ruta)
+        self.ventana.mostrar_vista("validacion")
+        self.assertIn(str(self.ventana.id_ejecucion), self.ventana.etiqueta_validacion.cget("text"))
+        self.ventana.validar(ruta)
+        filas = self.filas(self.ventana.tabla_validacion)
+        self.assertEqual(len(filas), len(POSICIONES_CARRIL) * len(Clase) + 1)
+        self.assertEqual(filas[-1][0], "Total")
+        self.assertEqual({fila[4] for fila in filas}, {"0"})
+        self.assertIn("intervalos comparados", self.ventana.resumen_validacion.cget("text"))
+
+    def test_cp15_sin_ejecucion_avisa_y_archivo_invalido_informa(self):
+        """RF-15, RNF-05: sin ejecución no abre el diálogo; un archivo que no es un conteo muestra un error."""
+        self.ventana.mostrar_vista("validacion")
+        with mock.patch("semaforo.interfaz.filedialog.askopenfilename") as dialogo:
+            self.ventana.validar()
+        dialogo.assert_not_called()
+        self.showwarning.assert_called_once()
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("validacion")
+        basura = self.carpeta / "basura.csv"
+        basura.write_text("no es un conteo", encoding="utf-8")
+        with mock.patch("semaforo.interfaz.messagebox.showerror") as error:
+            self.ventana.validar(basura)
+        error.assert_called_once()
+        self.assertEqual(self.ventana.tabla_validacion.get_children(), ())
+
+    def test_cp14_error_al_escribir_se_informa(self):
+        """RNF-05: si no se puede escribir (p. ej. el CSV está abierto en Excel) se informa y la app sigue."""
+        self.trazar_zonas()
+        self.analizar()
+        self.ventana.mostrar_vista("resultados")
+        with mock.patch("semaforo.interfaz.exportar_conteos", side_effect=PermissionError("archivo en uso")), \
+                mock.patch("semaforo.interfaz.messagebox.showerror") as error:
+            self.ventana.exportar_csv(self.carpeta / "conteos.csv")
+        error.assert_called_once()
 
 
 if __name__ == "__main__":

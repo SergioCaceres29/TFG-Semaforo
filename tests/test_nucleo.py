@@ -1,6 +1,8 @@
 """Pruebas de nucleo.py: carga y validación de los tres videos (HU-01, RF-01), generación y registro de los planes
 (HU-06, RF-12) y análisis de los tres videos con su visualización (CU-02, HU-07)."""
 
+import csv
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,7 +36,11 @@ from semaforo.nucleo import (
     cargar_video,
     comparar_planes,
     crear_gestor_zonas,
+    detalle_ejecucion,
+    exportar_conteos,
     generar_planes,
+    listar_ejecuciones,
+    validar_ejecucion,
     validar_videos_carriles,
 )
 from semaforo.persistencia import RepositorioSQLite
@@ -369,6 +375,82 @@ class TestGestorEjecucion(unittest.TestCase):
         self.assertEqual({m.duracion for m in metricas.values()}, {int(CUADROS_PRUEBA / FPS_PRUEBA)})
         for m in metricas.values():
             self.assertEqual(set(m.verde_sin_demanda), set(POSICIONES_CARRIL))
+
+    def test_cp13_detalle_de_la_ejecucion_para_resultados(self):
+        """CU-03, RF-13: parámetros, videos, conteos por intervalo y carril (3 clases por fila) y ambos planes."""
+        gestor, _ = self.analizar()
+        self.assertEqual([r.id_ejecucion for r in listar_ejecuciones(self.ruta_base)], [gestor.id_ejecucion])
+        detalle = detalle_ejecucion(gestor.id_ejecucion, self.ruta_base)
+        self.assertIs(detalle.resumen.estado, EstadoEjecucion.FINALIZADA)
+        self.assertEqual(detalle.resumen.parametros, PARAMETROS_ANALISIS)
+        self.assertEqual(set(detalle.resumen.videos), set(POSICIONES_CARRIL))
+        conteos = self.consultar(lambda repo: repo.consultar_conteos(gestor.id_ejecucion))
+        self.assertEqual(len(detalle.conteos) * len(Clase), len(conteos))
+        self.assertEqual({posicion for _, _, posicion, _ in detalle.conteos}, set(POSICIONES_CARRIL))
+        inicio, fin, _, cantidades = detalle.conteos[0]
+        self.assertEqual((inicio, fin), (0.0, PARAMETROS_ANALISIS.intervalo_seg))
+        self.assertEqual(set(cantidades), set(Clase))
+        self.assertTrue(all(detalle.planes[tipo] for tipo in TipoPlan))
+
+    def test_cp13_detalle_de_una_ejecucion_abortada_sin_conteos(self):
+        """CU-03: una ejecución sin conteos ni planes se muestra igual, con las listas vacías."""
+        videos = {p: carril.id_video for p, carril in self.carriles.items()}
+
+        def abortar(repo):
+            id_ejecucion = repo.insertar_ejecucion(PARAMETROS, videos, VERSION_MODELO)
+            repo.actualizar_estado_ejecucion(id_ejecucion, EstadoEjecucion.ABORTADA)
+            return id_ejecucion
+        detalle = detalle_ejecucion(self.consultar(abortar), self.ruta_base)
+        self.assertIs(detalle.resumen.estado, EstadoEjecucion.ABORTADA)
+        self.assertEqual(detalle.conteos, ())
+        self.assertEqual(detalle.planes, {tipo: [] for tipo in TipoPlan})
+        with self.assertRaises(ErrorConfiguracion):
+            detalle_ejecucion(999, self.ruta_base)
+
+    def conteo_manual_desde_exportacion(self, id_ejecucion: int, cambiar) -> Path:
+        """RF-15: exporta los conteos (RF-14) y reemplaza la cantidad de cada fila por cambiar(fila)."""
+        ruta = Path(self._temporal.name) / "manual.csv"
+        exportar_conteos(id_ejecucion, ruta, self.ruta_base)
+        with ruta.open(encoding="utf-8-sig", newline="") as archivo:
+            encabezado, *filas = list(csv.reader(archivo, delimiter=";"))
+        with ruta.open("w", encoding="utf-8-sig", newline="") as archivo:
+            escritor = csv.writer(archivo, delimiter=";")
+            escritor.writerow(encabezado)
+            escritor.writerows([*fila[:-1], cambiar(fila)] for fila in filas)
+        return ruta
+
+    def test_cp15_validacion_con_el_csv_exportado_como_plantilla(self):
+        """RF-15: con un auto de más por intervalo en el conteo manual, el error de autos es 1 por intervalo."""
+        gestor, _ = self.analizar()
+        ruta = self.conteo_manual_desde_exportacion(
+            gestor.id_ejecucion, lambda fila: str(int(fila[-1]) + (fila[6] == "auto")))
+        resultado = validar_ejecucion(gestor.id_ejecucion, ruta, self.ruta_base)
+        intervalos = len(self.consultar(lambda repo: repo.consultar_conteos(gestor.id_ejecucion))) // len(Clase)
+        self.assertEqual(resultado.intervalos_comparados, intervalos)
+        self.assertEqual(resultado.intervalos_sin_par, 0)
+        self.assertEqual(resultado.total.error, intervalos)
+        self.assertEqual(resultado.total.manual - resultado.total.automatico, intervalos)
+        for metrica in resultado.metricas:
+            self.assertEqual(metrica.error, intervalos // len(POSICIONES_CARRIL) if metrica.clase is Clase.AUTO else 0)
+        guardadas = self.consultar(lambda repo: repo._conexion.execute(
+            "SELECT (SELECT COUNT(*) FROM conteo_manual), (SELECT COUNT(*) FROM metrica_validacion)").fetchone())
+        self.assertEqual(guardadas[0], intervalos * len(Clase))
+        self.assertEqual(guardadas[1], sum(m.precision is not None for m in resultado.metricas))
+
+    def test_cp15_conteo_manual_que_no_corresponde_a_la_ejecucion(self):
+        """RNF-05: un video de otra ejecución o intervalos que no coinciden → mensaje controlado, sin guardar nada."""
+        gestor, _ = self.analizar()
+        ruta = self.conteo_manual_desde_exportacion(gestor.id_ejecucion, lambda fila: fila[-1])
+        texto = ruta.read_text(encoding="utf-8-sig")
+        corridos = re.sub(r";(\d+);(\d+);(auto|moto|camión);",
+                          lambda m: f";{int(m[1]) + 50};{int(m[2]) + 50};{m[3]};", texto)  # ningún intervalo coincide
+        for cambio in (texto.replace("carril1.mp4", "otro.mp4"), corridos):
+            ruta.write_text(cambio, encoding="utf-8-sig")
+            with self.subTest(cambio=cambio.splitlines()[1]), self.assertRaises(ErrorConfiguracion):
+                validar_ejecucion(gestor.id_ejecucion, ruta, self.ruta_base)
+        sin_cambios = self.consultar(lambda repo: repo._conexion.execute(
+            "SELECT COUNT(*) FROM conteo_manual").fetchone()[0])
+        self.assertEqual(sin_cambios, 0)
 
     def test_cp19_detecta_cada_20_cuadros_y_siempre_en_el_de_cierre(self):
         """RNF-03 (02/12/2026): se detecta 1 de cada DETECTAR_CADA_CUADROS cuadros y siempre el cuadro de cierre;

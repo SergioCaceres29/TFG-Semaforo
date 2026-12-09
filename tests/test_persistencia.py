@@ -1,6 +1,8 @@
-"""Pruebas de persistencia.py: zonas (HU-02, RF-03), ejecuciones y conteos (HU-08, RF-11, RNF-09) y eventos de
-fase de los planes (RF-12)."""
+"""Pruebas de persistencia.py: zonas (HU-02, RF-03), ejecuciones y conteos (HU-08, RF-11, RNF-09), eventos de
+fase de los planes (RF-12), exportación CSV (RF-14, RNF-10) y conteo manual y métricas de validación (RF-15)."""
 
+import codecs
+import csv
 import sqlite3
 import tempfile
 import unittest
@@ -13,12 +15,14 @@ from semaforo.modelos import (
     EstadoSemaforo,
     EventoFase,
     MetadatosVideo,
+    MetricaValidacion,
     Parametros,
     RegistroConteo,
+    RegistroConteoManual,
     TipoPlan,
     Zona,
 )
-from semaforo.persistencia import RepositorioSQLite
+from semaforo.persistencia import ENCABEZADO_CSV, RepositorioSQLite
 
 TRIANGULO = ((0, 0), (100, 0), (50, 80))
 CUADRADO = ((10, 10), (200, 10), (200, 200), (10, 200))
@@ -206,6 +210,31 @@ class TestRegistroConteos(unittest.TestCase):
             " ORDER BY posicion", (id_ejecucion,)).fetchall()
         self.assertEqual(dict(posiciones), self.videos)
 
+    def test_cp13_consulta_parametros_modelo_estado_y_videos(self):
+        """RF-13 (CP-13): lo guardado de la ejecución se puede consultar: parámetros, modelo, estado y videos."""
+        id_ejecucion = self.nueva_ejecucion()
+        self.repo.actualizar_estado_ejecucion(id_ejecucion, EstadoEjecucion.ABORTADA)
+        resumen = self.repo.consultar_ejecucion(id_ejecucion)
+        self.assertEqual(resumen.id_ejecucion, id_ejecucion)
+        self.assertEqual(resumen.parametros, PARAMETROS)
+        self.assertEqual(resumen.version_modelo, VERSION_MODELO)
+        self.assertIs(resumen.estado, EstadoEjecucion.ABORTADA)
+        self.assertEqual(resumen.videos, {p: f"carril{p}.mp4" for p in (1, 2, 3)})
+        self.assertTrue(resumen.fecha_hora)
+
+    def test_cp13_lista_de_la_mas_reciente_a_la_mas_antigua(self):
+        """RF-13, CU-03: todas las ejecuciones guardadas, cada una con sus tres videos."""
+        primera, segunda = self.nueva_ejecucion(), self.nueva_ejecucion()
+        resumenes = self.repo.consultar_ejecuciones()
+        self.assertEqual([r.id_ejecucion for r in resumenes], [segunda, primera])
+        self.assertTrue(all(len(r.videos) == 3 for r in resumenes))
+
+    def test_cp13_sin_ejecuciones_y_ejecucion_inexistente(self):
+        """CU-03: base sin ejecuciones → lista vacía; una ejecución que no existe es un error controlado."""
+        self.assertEqual(self.repo.consultar_ejecuciones(), [])
+        with self.assertRaises(ErrorConfiguracion):
+            self.repo.consultar_ejecucion(99)
+
     def test_ejecucion_requiere_los_tres_videos(self):
         """RN-01: una ejecución procesa siempre los tres carriles."""
         with self.assertRaises(ErrorConfiguracion):
@@ -227,6 +256,121 @@ class TestRegistroConteos(unittest.TestCase):
         self.repo.insertar_conteo(id_ejecucion, self.zonas[2], {Clase.AUTO: 1}, 0.0, 10.0)
         with self.assertRaises(ErrorConfiguracion):
             self.repo.eliminar_zona(self.videos[2])
+
+
+class TestExportacionCsv(unittest.TestCase):
+    """RF-14 (CP-14) y RNF-10 (CP-26): conteos de una ejecución a CSV, legible en Excel en español."""
+
+    def setUp(self):
+        self.repo = RepositorioSQLite()
+        self.videos, self.zonas = preparar_carriles(self.repo)
+        carpeta = tempfile.TemporaryDirectory()
+        self.addCleanup(carpeta.cleanup)
+        self.carpeta = Path(carpeta.name)
+        self.ruta = self.carpeta / "conteos.csv"
+
+    def tearDown(self):
+        self.repo.cerrar()
+
+    def leer(self) -> list[list[str]]:
+        with self.ruta.open(encoding="utf-8-sig", newline="") as archivo:
+            return list(csv.reader(archivo, delimiter=";"))
+
+    def test_cp14_csv_con_una_fila_por_intervalo_carril_y_clase(self):
+        """RF-14: encabezado y una fila por intervalo, carril y clase, ordenadas por intervalo y carril."""
+        id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        self.repo.insertar_conteo(id_ejecucion, self.zonas[2], {Clase.AUTO: 3, Clase.CAMION: 1}, 0.0, 10.0)
+        self.repo.insertar_conteo(id_ejecucion, self.zonas[1], {Clase.MOTO: 2}, 0.0, 10.0)
+        self.repo.insertar_conteo(id_ejecucion, self.zonas[1], {}, 10.0, 20.5)
+        filas = self.repo.exportar_csv(id_ejecucion, self.ruta)
+        contenido = self.leer()
+        self.assertEqual(filas, 9)
+        self.assertEqual(contenido[0], list(ENCABEZADO_CSV))
+        self.assertEqual(contenido[1:4], [
+            [str(id_ejecucion), "1", "Ruta 14", "carril1.mp4", "0", "10", "auto", "0"],
+            [str(id_ejecucion), "1", "Ruta 14", "carril1.mp4", "0", "10", "moto", "2"],
+            [str(id_ejecucion), "1", "Ruta 14", "carril1.mp4", "0", "10", "camión", "0"],
+        ])
+        self.assertEqual([fila[1] for fila in contenido[4:7]], ["2", "2", "2"])
+        self.assertEqual(contenido[-1][4:6], ["10", "20,5"])  # coma decimal, como la lee Excel en español
+
+    def test_cp14_solo_exporta_la_ejecucion_pedida(self):
+        """RF-14, RN-09: otra ejecución con los mismos videos no se mezcla en el archivo."""
+        primera = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        segunda = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        self.repo.insertar_conteo(primera, self.zonas[1], {Clase.AUTO: 1}, 0.0, 10.0)
+        self.repo.insertar_conteo(segunda, self.zonas[1], {Clase.AUTO: 7}, 0.0, 10.0)
+        self.repo.exportar_csv(segunda, self.ruta)
+        self.assertEqual({fila[0] for fila in self.leer()[1:]}, {str(segunda)})
+
+    def test_cp14_sin_conteos_solo_encabezado_y_ejecucion_inexistente(self):
+        """RF-14: una ejecución abortada sin conteos da un CSV con el encabezado; una inexistente, error controlado."""
+        id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        self.assertEqual(self.repo.exportar_csv(id_ejecucion, self.ruta), 0)
+        self.assertEqual(self.leer(), [list(ENCABEZADO_CSV)])
+        with self.assertRaises(ErrorConfiguracion):
+            self.repo.exportar_csv(99, self.carpeta / "otra.csv")
+
+    def test_cp26_csv_conserva_tildes_y_estructura(self):
+        """RNF-10: BOM utf-8 (Excel detecta la codificación), separador ';' y todas las filas con 8 columnas."""
+        id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+        self.repo.insertar_conteo(id_ejecucion, self.zonas[2], {Clase.CAMION: 2}, 0.0, 10.0)
+        self.repo.exportar_csv(id_ejecucion, self.ruta)
+        self.assertTrue(self.ruta.read_bytes().startswith(codecs.BOM_UTF8))
+        contenido = self.leer()
+        self.assertEqual({len(fila) for fila in contenido}, {len(ENCABEZADO_CSV)})
+        self.assertIn("ejecución", contenido[0])
+        self.assertEqual({fila[2] for fila in contenido[1:]}, {"Sagrado Corazón"})
+        self.assertIn("camión", {fila[6] for fila in contenido[1:]})
+
+
+class TestConteoManualYMetricas(unittest.TestCase):
+    """RF-15: conteo manual de referencia por video y métricas de validación por ejecución."""
+
+    def setUp(self):
+        self.repo = RepositorioSQLite()
+        self.videos, self.zonas = preparar_carriles(self.repo)
+        self.id_ejecucion = self.repo.insertar_ejecucion(PARAMETROS, self.videos, VERSION_MODELO)
+
+    def tearDown(self):
+        self.repo.cerrar()
+
+    def manuales(self, id_video: int) -> list[tuple]:
+        return self.repo._conexion.execute(
+            "SELECT id_zona, id_clase, intervalo_inicio, intervalo_fin, cantidad_referencia FROM conteo_manual"
+            " WHERE id_video = ? ORDER BY id_conteo_manual", (id_video,)).fetchall()
+
+    def test_cp15_videos_de_la_ejecucion_por_carril(self):
+        """RF-15: el CSV identifica cada carril por el nombre de su video."""
+        self.assertEqual(self.repo.videos_por_posicion(self.id_ejecucion),
+                         {p: (self.videos[p], f"carril{p}.mp4") for p in (1, 2, 3)})
+
+    def test_cp15_conteo_manual_en_la_zona_del_video_y_reemplazo(self):
+        """RF-15: se guarda en la zona del carril del video; cargarlo de nuevo reemplaza el anterior."""
+        primero = [RegistroConteoManual("carril2.mp4", Clase.AUTO, 5, 0.0, 10.0),
+                   RegistroConteoManual("carril2.mp4", Clase.CAMION, 1, 0.0, 10.0)]
+        self.repo.guardar_conteo_manual(self.videos[2], primero)
+        self.assertEqual(self.manuales(self.videos[2]),
+                         [(self.zonas[2], 1, 0.0, 10.0, 5), (self.zonas[2], 3, 0.0, 10.0, 1)])
+        self.repo.guardar_conteo_manual(self.videos[2], [RegistroConteoManual("carril2.mp4", Clase.MOTO, 2, 0.0, 10.0)])
+        self.assertEqual(self.manuales(self.videos[2]), [(self.zonas[2], 2, 0.0, 10.0, 2)])
+
+    def test_cp15_video_sin_zona_no_admite_conteo_manual(self):
+        """RN-09: el conteo manual va asociado a una zona; sin zona es un error controlado."""
+        sin_zona = self.repo.registrar_video(metadatos("sin_zona.mp4"))
+        with self.assertRaises(ErrorConfiguracion):
+            self.repo.guardar_conteo_manual(sin_zona, [RegistroConteoManual("sin_zona.mp4", Clase.AUTO, 1, 0.0, 10.0)])
+
+    def test_cp15_metricas_por_zona_y_clase_sin_las_no_definidas(self):
+        """RF-15: una fila por carril y clase con precisión y error; con ΣCm = 0 no hay precisión y no se guarda."""
+        metricas = [MetricaValidacion(1, Clase.AUTO, 6, 7, 1), MetricaValidacion(3, Clase.MOTO, 0, 0, 0)]
+        self.assertEqual(self.repo.insertar_metricas_validacion(self.id_ejecucion, metricas), 1)
+        filas = self.repo._conexion.execute(
+            "SELECT id_ejecucion, id_zona, id_clase, precision, error_conteo FROM metrica_validacion").fetchall()
+        self.assertEqual(len(filas), 1)
+        self.assertEqual(filas[0][:3], (self.id_ejecucion, self.zonas[1], 1))
+        self.assertAlmostEqual(filas[0][3], 100 * 6 / 7)
+        self.assertEqual(filas[0][4], 1)
 
 
 VERDE, AMARILLO, ROJO = EstadoSemaforo.VERDE, EstadoSemaforo.AMARILLO, EstadoSemaforo.ROJO
