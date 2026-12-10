@@ -8,6 +8,7 @@ import csv
 import tempfile
 import threading
 import tkinter as tk
+from tkinter import font as tkfont
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,11 +17,14 @@ from semaforo.interfaz import (
     FILA_TOTAL,
     LUZ_APAGADA,
     LUZ_ENCENDIDA,
+    MODULOS,
+    TAM_TEXTO,
     EstadoReproduccion,
     InterfazPrincipal,
     color_luz,
     formatear_tiempo,
     rectangulo_video,
+    registrar_fuentes,
 )
 from semaforo.nucleo import PARAMETROS_INICIALES, GestorEjecucion, comparar_planes, crear_gestor_zonas
 from semaforo.modelos import POSICIONES_CARRIL, Clase, EstadoEjecucion, EstadoSemaforo, TipoPlan
@@ -47,6 +51,15 @@ class TestPresentacion(unittest.TestCase):
     def test_video_vertical_usa_su_propia_relacion(self):
         """Un video 1080×1920 ocupa un rectángulo 9:16, así la zona coincide con la imagen."""
         self.assertEqual(rectangulo_video(400, 320, 1080 / 1920), (110, 0, 290, 320))
+
+    def test_barra_lateral_solo_con_modulos_que_tienen_datos(self):
+        """Videos, análisis y demostración están en el panel de carriles: no tienen vista propia vacía."""
+        self.assertEqual([m.clave for m in MODULOS], ["panel", "parametros", "resultados", "validacion"])
+
+    def test_sin_fuentes_en_la_carpeta_no_carga_ninguna(self):
+        """Sin Roboto en la carpeta, la interfaz sigue con la fuente del sistema."""
+        with tempfile.TemporaryDirectory() as carpeta:
+            self.assertEqual(registrar_fuentes(Path(carpeta)), 0)
 
 
 class VentanaOculta(unittest.TestCase):
@@ -75,6 +88,26 @@ class VentanaOculta(unittest.TestCase):
         tarjeta = self.ventana.tarjetas[posicion]
         tarjeta.seleccionar_archivo(ruta)
         tarjeta.cargar_video()
+
+
+class TestLegibilidad(VentanaOculta):
+    """Todo texto de la interfaz se lee a 14 puntos o más."""
+
+    def test_ningun_texto_menor_al_tamano_minimo(self):
+        chicos = []
+        pendientes = [self.ventana]
+        while pendientes:
+            widget = pendientes.pop()
+            pendientes.extend(widget.winfo_children())
+            fuentes = []
+            if "font" in widget.keys():
+                fuentes.append(widget.cget("font"))
+            if isinstance(widget, tk.Canvas):
+                fuentes += [widget.itemcget(i, "font") for i in widget.find_all() if widget.type(i) == "text"]
+            for fuente in fuentes:
+                if tkfont.Font(root=self.ventana, font=fuente).actual("size") < TAM_TEXTO:
+                    chicos.append((str(widget), fuente))
+        self.assertEqual(chicos, [])
 
 
 class TestParametrosVentana(VentanaOculta):

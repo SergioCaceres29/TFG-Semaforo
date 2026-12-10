@@ -1,0 +1,5 @@
+Roboto para la interfaz (Google, licencia Apache 2.0: LICENSE-Roboto.txt).
+Fuente: https://github.com/googlefonts/roboto-2 (src/hinted).
+
+La interfaz carga Roboto-Regular.ttf y Roboto-Bold.ttf al iniciar, solo para el programa,
+sin instalarlas en Windows. Si no estan, usa Segoe UI.

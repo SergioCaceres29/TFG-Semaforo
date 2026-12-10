@@ -1,4 +1,4 @@
-"""Detección y clasificación de vehículos con el modelo YOLO26n propio (HU-03, RF-04, RF-05).
+"""Detección y clasificación de vehículos con el modelo YOLO11s propio (HU-03, RF-04, RF-05).
 
 Único módulo que importa `ultralytics` y `torch` (CLAUDE.md §2). Se importan al cargar el modelo para
 que el resto del programa arranque sin esperar a PyTorch.

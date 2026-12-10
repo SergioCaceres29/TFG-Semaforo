@@ -1,0 +1,43 @@
+# Versiones exactas del entorno de la notebook de referencia (pip freeze, 09/12/2026).
+# Instalar con: pip install -r requirements-lock.txt  y luego  pip install -e .
+--extra-index-url https://download.pytorch.org/whl/cu126
+anyio==4.16.0
+certifi==2026.10.23
+charset-normalizer==3.5.2
+contourpy==1.4.0
+cycler==0.12.1
+filelock==4.2.10
+fonttools==4.68.0
+fsspec==2026.9.0
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+Jinja2==3.1.6
+kiwisolver==1.5.1
+MarkupSafe==3.0.4
+matplotlib==3.11.2
+mpmath==1.3.0
+networkx==3.7
+numpy==2.5.5
+nvidia-ml-py==13.615.71
+opencv-python==4.13.0.92
+packaging==26.3
+pillow==13.0.0
+polars==2.1.0
+polars-runtime-32==2.1.0
+psutil==7.2.2
+pyparsing==3.3.3
+python-dateutil==4.0.0
+requests==2.34.2
+ruff==0.17.5
+setuptools==84.2.1
+sympy==1.14.0
+torch==2.14.1+cu126
+torchvision==0.29.1+cu126
+typing_extensions==4.16.0
+tzdata==2026.6
+ultralytics==8.4.215
+ultralytics-platform==0.1.111
+ultralytics-thop==2.2.5
+urllib3==2.8.0
