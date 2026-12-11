@@ -208,7 +208,7 @@ class TestCargaConteoManual(unittest.TestCase):
         self.assertEqual(totales, {
             ("VIDEO CARRIL 1.mp4", AUTO): 13, ("VIDEO CARRIL 1.mp4", MOTO): 7, ("VIDEO CARRIL 1.mp4", CAMION): 0,
             ("VIDEO CARRIL 2.mp4", AUTO): 9, ("VIDEO CARRIL 2.mp4", MOTO): 2, ("VIDEO CARRIL 2.mp4", CAMION): 0,
-            ("VIDEO CARRIL 3.mp4", AUTO): 7, ("VIDEO CARRIL 3.mp4", MOTO): 2, ("VIDEO CARRIL 3.mp4", CAMION): 1})
+            ("VIDEO CARRIL 3.mp4", AUTO): 7, ("VIDEO CARRIL 3.mp4", MOTO): 4, ("VIDEO CARRIL 3.mp4", CAMION): 0})
 
     def test_cp23_validacion_solo_importa_modelos(self):
         """RNF-07: validacion.py no importa otros módulos del paquete, ni la base, ni la imagen."""

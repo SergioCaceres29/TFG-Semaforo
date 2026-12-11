@@ -138,6 +138,8 @@ class TestPrecisionDelConteo(unittest.TestCase):
         cada zona en el cuadro de cierre del intervalo 0–10 s, mismo criterio que RN-03).
         Procedimiento: en la app, cargar los tres videos, trazar las zonas con que se contó, analizar con los
         parámetros iniciales (intervalo 10 s) y, en Validación, cargar ese CSV; la precisión total debe ser ≥ 90 %.
+        Resultado (10/12/2026): precisión total 58,2 % en 18 intervalos de los tres carriles. CP-18 rechazado y
+        RNF-02 no cumple; se declara como limitación del prototipo (R-14: el dataset tiene otro encuadre).
         """
 
 

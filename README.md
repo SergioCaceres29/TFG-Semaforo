@@ -80,6 +80,7 @@ datos/validacion/     conteo manual de referencia
 docs/specs/      requisitos.md y diseno.md
 .claude/rules/   reglas de la IA por módulo (decisión, persistencia, pruebas)
 notebooks/       reservado para el notebook de entrenamiento (se ejecutó en Google Colab)
-herramientas/    scripts auxiliares (verificar modelo, medir tiempo y RAM del análisis: medir_rendimiento.py)
+herramientas/    scripts auxiliares (verificar_modelo.py; medir_rendimiento.py: tiempo y RAM del análisis;
+                 medir_inferencia_gpu.py: tiempo de inferencia por imagen; pruebas_por_requisito.py: pruebas de un requisito)
 tests/fabrica_videos.py  genera los videos de prueba (mp4 corto, mp4 corrupto y .avi) en una carpeta temporal
 ```
