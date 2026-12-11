@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "semaforo"
-version = "0.3.0"  # SemVer por sprint (CLAUDE.md §5): v0.3.0 = cierre del Sprint 3
+version = "1.0.0"  # SemVer: v1.0.0 = entrega final (Sprint 4 y cierre)
 description = "PoC de conteo vehicular y simulación semafórica (TFG)"
 authors = [{ name = "Sergio Andrés Cáceres Surnyak" }]
 requires-python = "==3.13.*"
@@ -17,7 +17,7 @@ dev = ["ruff"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-semaforo = ["esquema.sql"]
+semaforo = ["esquema.sql", "fuentes/*.ttf"]
 
 # Estilo PEP 8 (CLAUDE.md §4): ruff check src tests
 [tool.ruff]

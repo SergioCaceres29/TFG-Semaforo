@@ -7,15 +7,22 @@ si nadie supera el umbral, ciclo fijo (RN-08). Reglas de la simulación en docs/
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 
 from semaforo.control_fases import CambioEstado, ControladorSemaforo
-from semaforo.modelos import POSICIONES_CARRIL, EventoFase, Parametros, RegistroConteo, TipoPlan, siguiente_carril
+from semaforo.modelos import (
+    POSICIONES_CARRIL,
+    EventoFase,
+    Parametros,
+    RegistroConteo,
+    SerieDemanda,
+    TipoPlan,
+    demanda_en_instante,
+    siguiente_carril,
+)
 
-SerieDemanda = tuple[tuple[float, int], ...]
-"""Demanda de un carril por intervalo cerrado: (intervalo_fin en s del video, demanda), ordenada por fin."""
+__all__ = ["MotorDecision", "SerieDemanda", "agrupar_demanda", "demanda_en_instante"]
 
 
 def agrupar_demanda(conteos: Iterable[RegistroConteo], posicion_por_zona: Mapping[int, int]) -> dict[int, SerieDemanda]:
@@ -24,12 +31,6 @@ def agrupar_demanda(conteos: Iterable[RegistroConteo], posicion_por_zona: Mappin
     for conteo in conteos:
         sumas[posicion_por_zona[conteo.id_zona]][conteo.intervalo_fin] += conteo.cantidad
     return {posicion: tuple(sorted(por_fin.items())) for posicion, por_fin in sumas.items()}
-
-
-def demanda_en_instante(serie: SerieDemanda, t_video: float) -> int:
-    """RN-11 (regla 1a, 20/11/2026): demanda del último intervalo con fin ≤ t_video; 0 antes del primer cierre."""
-    cerrados = bisect_right(serie, t_video, key=lambda intervalo: intervalo[0])
-    return serie[cerrados - 1][1] if cerrados else 0
 
 
 class MotorDecision:

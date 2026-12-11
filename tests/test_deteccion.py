@@ -118,12 +118,22 @@ class TestMetasDelModelo(unittest.TestCase):
         `metrics.box.map50` en el informe de pruebas (Etapa 4). Resultado obtenido: completar a mano.
         """
 
-    @unittest.skip("Manual: se mide en la integración (Sprint 4) analizando los tres videos 1920×1080")
+    @unittest.skip("Manual: necesita best.pt y los videos reales; se mide con herramientas/medir_rendimiento.py")
+    def test_cp19_tiempo_del_analisis_con_los_tres_videos(self):
+        """RNF-03: el análisis de los tres videos tarda ≤ 2 × su duración en la notebook de referencia.
+
+        Procedimiento: `python herramientas/medir_rendimiento.py` (mismo análisis que la interfaz, sobre una copia
+        de la base), con la notebook enchufada. Resultado 07/12/2026, videos reales (11,6 s): 1,51 × y 1,48 ×,
+        con 2,9 s de carga del modelo incluidos. Antes de reducir los cuadros en dos pasos daba 1,82 × a 2,97 × según
+        la temperatura de la GPU (freno térmico a 93 °C).
+        """
+
+    @unittest.skip("Manual: necesita best.pt y los videos reales; se mide con herramientas/medir_rendimiento.py")
     def test_cp20_ram_analizando_tres_videos(self):
         """RNF-04: ≤ 8 GB de RAM durante el análisis de los tres videos.
 
-        Procedimiento: ejecutar un análisis completo y registrar el pico de memoria del proceso
-        (Administrador de tareas → Detalles → «Espacio de trabajo máximo»).
+        Procedimiento: `python herramientas/medir_rendimiento.py`, que informa el pico del conjunto de trabajo del
+        proceso (el «Espacio de trabajo máximo» del Administrador de tareas). Resultado 07/12/2026: 1,66 GB.
         """
 
 

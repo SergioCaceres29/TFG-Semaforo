@@ -5,5 +5,5 @@ torch==2.14.*
 # torchvision fijo en la versión que publica el índice cu126: con un rango, pip tomaba la 0.29.2 de PyPI
 # (solo CPU) y torchvision::nms fallaba en CUDA.
 torchvision==0.29.1
-ultralytics>=8.4
+ultralytics==8.4.215
 opencv-python==4.13.*

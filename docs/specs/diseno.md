@@ -9,9 +9,17 @@ InterfazPrincipal: seleccionar_archivo(posicion), trazar_zonas(posicion), config
                    cancelar_analisis(), elegir_plan(tipo_plan), reproducir(), pausar(), detener(), cambiar_velocidad(factor),
                    mostrar_estados(estados), mostrar_comparacion(metricas)
 GestorEjecucion  (-id_ejecucion: int): analizar(videos, parametros), cancelar(), generar_planes()
-                   (generar_planes ya existe como función de nucleo.py, RF-12: generar_planes(repositorio, id_ejecucion,
-                   parametros, duracion) -> {TipoPlan: list[EventoFase]}; GestorEjecucion la usará en la integración)
+                   (implementado en HU-07: GestorEjecucion(publicar, ruta_base, fabrica_detector);
+                   iniciar(carriles, parametros, tamanos) valida y lanza analizar(...) en un hilo aparte; cancelar(),
+                   esperar(); al terminar llama a la función generar_planes(repositorio, id_ejecucion, parametros,
+                   duracion) de RF-12. Publica CuadroCarril, ActualizacionCarril, ProgresoEjecucion y ResultadoAnalisis)
 GestorDemostracion: cargar_plan(id_ejecucion, tipo_plan), reproducir(), pausar(), detener(), cambiar_velocidad(factor)
+                   (implementado en HU-09: GestorDemostracion(ruta_base); cargar_plan(id_ejecucion, tipo_plan,
+                   carriles, tamanos) -> mensajes iniciales; avanzar(segundos_reloj) -> mensajes (t_sim += reloj ×
+                   velocidad); cambiar_velocidad(1 | 2); cerrar() = detener; pausar = la interfaz deja de llamar a
+                   avanzar. t_video(p), cuadro_actual(p), estados_en(t). Los videos salen de los carriles que tiene
+                   cargados la interfaz: la tabla video guarda el nombre del archivo, no la ruta.
+                   + comparar_planes(id_ejecucion, ruta_base) -> {TipoPlan: MetricasPlan}, solo lectura)
 LectorVideo      : abrir(ruta) -> bool, leer_cuadro() -> (cuadro, marca_tiempo), ir_a_cuadro(n), obtener_metadatos(), cerrar()
 Detector         (-umbral_confianza: float): cargar_modelo(pesos), detectar(cuadros) -> list[list[Deteccion]], filtrar_por_clase()
 ContadorZonas    : cargar_zonas(id_video), evaluar_pertenencia(deteccion), acumular_por_intervalo(), obtener_demanda_por_carril()
@@ -22,10 +30,16 @@ MotorDecision    (parametros: Parametros): generar_plan_recomendado(demanda, dur
 ControladorSemaforo (parametros, carril_inicial=1): solicitar_transicion(carril) -> bool, avanzar(), verificar_tiempos(),
                    obtener_estados(), tiempos_rojo(); atributos t_sim, t_video[p], cambios: list[CambioEstado]
 Visualizador     : dibujar_detecciones(), dibujar_zonas(), dibujar_conteos(), dibujar_estado_semaforico()
+                   (HU-07: componer_analisis(cuadro, detecciones, zona, conteo, ancho_max, alto_max) -> bytes PPM)
 RepositorioSQLite: insertar_ejecucion(), actualizar_estado_ejecucion(), insertar_conteo(),
                    insertar_evento_fase(id_ejecucion, eventos) (ambos planes en una transacción), consultar_conteos(),
-                   consultar_plan(id_ejecucion, tipo_plan) -> list[EventoFase], zonas_por_posicion(id_ejecucion), exportar_csv()
-ValidadorResultados: cargar_conteo_manual(), calcular_metricas(), calcular_comparacion_planes(), generar_reporte()
+                   consultar_plan(id_ejecucion, tipo_plan) -> list[EventoFase], zonas_por_posicion(id_ejecucion), exportar_csv(id_ejecucion, ruta) -> filas (RF-14)
+ValidadorResultados: cargar_conteo_manual(ruta) -> list[RegistroConteoManual], calcular_metricas(automatico, manual)
+                   -> ResultadoValidacion (RF-15; claves (posición, inicio, fin, clase)), calcular_comparacion_planes(),
+                   generar_reporte()
+                   (HU-09: calcular_comparacion_planes(planes, demanda) -> {TipoPlan: MetricasPlan} y
+                   calcular_metricas_plan(eventos, demanda); demanda_en_instante y SerieDemanda pasaron a modelos.py
+                   para que la usen decision.py y validacion.py sin romper las reglas de dependencia)
 ```
 
 `GestorDemostracion` vive en `nucleo.py` (Tabla 28: el núcleo coordina el análisis **y** la demostración). Los nombres de métodos nuevos son propuesta: confirmarlos en el plan de cada HU.
@@ -139,7 +153,7 @@ agregar el evento al plan (con su tipo de plan y la demanda asociada) para regis
 3. **Estado inicial del plan RECOMENDADO**: en `t_sim = 0` el carril 1 arranca en verde por ciclo fijo y el resto en rojo; desde la primera evaluación decide la demanda (respetando `verde_min`).
 4. **Un solo verde a la vez** (RN-06): los tres carriles son conflictivos entre sí.
 5. **Ejecución abortada**: no genera planes; la interfaz informa que el análisis se interrumpió.
-6. **Amarillo en las métricas** (RF-17, HU-09): se asume que no suma a ninguna; se revisa en el Sprint 4.
+6. **Amarillo en las métricas** (RF-17, HU-09): no suma a ninguna (confirmado por el autor el 02/12/2026). En amarillo el `t_video` sí avanza (RN-11).
 7. **Empate total** (RN-07): a igual demanda e igual tiempo en rojo gana la **menor posición**, con un verde de `verde_min`; al cumplirse se reevalúa.
 8. **Tiempo en rojo**: segundos de `t_sim` desde que el carril pasó a rojo; se reinicia al pasar a verde.
 9. **RN-08 dentro del RECOMENDADO**: mientras nadie supere el umbral sigue el ciclo fijo normal (cada verde hasta `verde_max`, amarillo y siguiente por posición desde el carril actual, 1 → 2 → 3 → 1). En la primera evaluación en que alguien supere el umbral manda la demanda, respetando `verde_min` del verde vigente.

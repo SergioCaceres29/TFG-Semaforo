@@ -1,11 +1,14 @@
 """Persistencia (HU-08, RF-03, RF-11..14): único módulo con acceso a SQLite.
 
-Cubre videos y zonas virtuales (HU-02), ejecuciones y conteos (HU-08) y eventos de fase de los planes (RF-12).
+Cubre videos y zonas virtuales (HU-02), ejecuciones y conteos (HU-08), eventos de fase de los planes (RF-12),
+la consulta de lo guardado de cada ejecución (RF-13), la exportación de los conteos a CSV (RF-14) y el conteo manual
+con las métricas de validación (RF-15).
 `conteo` y `evento_fase` son de solo inserción (RNF-09); los triggers del esquema lo garantizan.
 """
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import sqlite3
@@ -15,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from semaforo.modelos import (
+    ENCABEZADO_CSV,
     POSICIONES_CARRIL,
     Clase,
     ErrorConfiguracion,
@@ -22,8 +26,11 @@ from semaforo.modelos import (
     EstadoSemaforo,
     EventoFase,
     MetadatosVideo,
+    MetricaValidacion,
     Parametros,
     RegistroConteo,
+    RegistroConteoManual,
+    ResumenEjecucion,
     TipoPlan,
     Zona,
 )
@@ -32,6 +39,11 @@ registro = logging.getLogger(__name__)
 
 RUTA_ESQUEMA = Path(__file__).with_name("esquema.sql")
 BASE_EN_MEMORIA = ":memory:"
+
+SEPARADOR_CSV = ";"
+"""RNF-10: Excel en español usa la coma como separador decimal y espera ';' entre columnas."""
+CLASE_CSV = {"auto": "auto", "moto": "moto", "camion": "camión"}
+"""Descripción de clase_vehiculo → texto del CSV (la base la guarda sin tilde)."""
 
 
 class RepositorioSQLite:
@@ -126,6 +138,34 @@ class RepositorioSQLite:
                                       (id_ejecucion,)).fetchone()
         return EstadoEjecucion(fila[0])
 
+    def consultar_ejecuciones(self) -> list[ResumenEjecucion]:
+        """RF-13, CU-03: ejecuciones guardadas, de la más reciente a la más antigua, con parámetros y videos."""
+        return self._resumenes(None)
+
+    def consultar_ejecucion(self, id_ejecucion: int) -> ResumenEjecucion:
+        """RF-13 (CP-13): parámetros, versión del modelo, estado y videos de una ejecución."""
+        resumenes = self._resumenes(id_ejecucion)
+        if not resumenes:
+            raise ErrorConfiguracion(f"No existe la ejecución {id_ejecucion}.")
+        return resumenes[0]
+
+    def _resumenes(self, id_ejecucion: int | None) -> list[ResumenEjecucion]:
+        """Una ejecución, o todas si `id_ejecucion` es None (`? IS NULL` evita armar la consulta con texto)."""
+        filas = self._conexion.execute(
+            "SELECT id_ejecucion, fecha_hora, version_modelo, umbral_demanda, umbral_confianza, intervalo_seg,"
+            " verde_min, verde_max, amarillo, estado FROM ejecucion"
+            " WHERE ? IS NULL OR id_ejecucion = ? ORDER BY id_ejecucion DESC",
+            (id_ejecucion, id_ejecucion)).fetchall()
+        videos: dict[int, dict[int, str]] = {}
+        for id_fila, posicion, nombre in self._conexion.execute(
+                "SELECT ev.id_ejecucion, ev.posicion, v.nombre_archivo FROM ejecucion_video ev"
+                " JOIN video v ON v.id_video = ev.id_video"
+                " WHERE ? IS NULL OR ev.id_ejecucion = ? ORDER BY ev.posicion", (id_ejecucion, id_ejecucion)):
+            videos.setdefault(id_fila, {})[posicion] = nombre
+        return [ResumenEjecucion(id_fila, fecha_hora, version, Parametros(*valores), EstadoEjecucion(estado),
+                                 videos.get(id_fila, {}))
+                for id_fila, fecha_hora, version, *valores, estado in filas]
+
     def insertar_conteo(self, id_ejecucion: int, id_zona: int, conteo: Mapping[Clase, int],
                         intervalo_inicio: float, intervalo_fin: float) -> None:
         """HU-08 CA-01, CA-04 / RF-11: una fila por clase al cierre del intervalo.
@@ -189,6 +229,71 @@ class RepositorioSQLite:
         return [EventoFase(tipo_plan, posicion, EstadoSemaforo(estado), int(marca), duracion, demanda)
                 for posicion, estado, marca, duracion, demanda in filas]
 
+    def videos_por_posicion(self, id_ejecucion: int) -> dict[int, tuple[int, str]]:
+        """RF-15: (id_video, nombre de archivo) de cada carril (posición 1..3) de la ejecución."""
+        filas = self._conexion.execute(
+            "SELECT ev.posicion, v.id_video, v.nombre_archivo FROM ejecucion_video ev"
+            " JOIN video v ON v.id_video = ev.id_video WHERE ev.id_ejecucion = ?", (id_ejecucion,)).fetchall()
+        return {posicion: (id_video, nombre) for posicion, id_video, nombre in filas}
+
+    def guardar_conteo_manual(self, id_video: int, registros: Iterable[RegistroConteoManual]) -> None:
+        """RF-15: guarda el conteo manual del video en la zona de su carril; uno nuevo reemplaza al anterior.
+
+        `conteo_manual` es la referencia del video (no un resultado de la ejecución), así que no es de solo inserción.
+        """
+        id_zona = self._id_zona(id_video)
+        if id_zona is None:
+            raise ErrorConfiguracion("El video no tiene zona virtual: no se puede asociar el conteo manual.")
+        filas = [(id_video, id_zona, r.clase.descripcion, r.intervalo_inicio, r.intervalo_fin, r.cantidad)
+                 for r in registros]
+        with self._conexion:
+            self._conexion.execute("DELETE FROM conteo_manual WHERE id_video = ?", (id_video,))
+            self._conexion.executemany(
+                "INSERT INTO conteo_manual (id_video, id_zona, id_clase, intervalo_inicio, intervalo_fin,"
+                " cantidad_referencia) VALUES (?, ?, (SELECT id_clase FROM clase_vehiculo WHERE descripcion = ?),"
+                " ?, ?, ?)", filas)
+
+    def insertar_metricas_validacion(self, id_ejecucion: int, metricas: Iterable[MetricaValidacion]) -> int:
+        """RF-15: guarda precisión y error por carril y clase; las de precisión no definida (ΣCm = 0) no se guardan.
+
+        Cada validación agrega filas nuevas (historial). Devuelve cuántas se guardaron.
+        """
+        zonas = self.zonas_por_posicion(id_ejecucion)
+        filas = [(id_ejecucion, zonas[m.posicion], m.clase.descripcion, m.precision, m.error) for m in metricas
+                 if m.precision is not None and m.posicion is not None and m.clase is not None]
+        with self._conexion:
+            self._conexion.executemany(
+                "INSERT INTO metrica_validacion (id_ejecucion, id_zona, id_clase, precision, error_conteo)"
+                " VALUES (?, ?, (SELECT id_clase FROM clase_vehiculo WHERE descripcion = ?), ?, ?)", filas)
+        return len(filas)
+
+    def exportar_csv(self, id_ejecucion: int, ruta: Path | str) -> int:
+        """RF-14, RNF-10: escribe los conteos de la ejecución en `ruta` y devuelve cuántas filas de datos tiene.
+
+        Una fila por intervalo, carril y clase, ordenadas por intervalo y carril. utf-8 con BOM, separador ';' y coma
+        decimal para que Excel en español lo abra con sus columnas y tildes. Solo lee la base.
+        """
+        self.consultar_ejecucion(id_ejecucion)  # ErrorConfiguracion si no existe
+        filas = self._conexion.execute(
+            "SELECT ev.posicion, z.nombre_carril, v.nombre_archivo, c.intervalo_inicio, c.intervalo_fin,"
+            " cv.descripcion, c.cantidad FROM conteo c"
+            " JOIN zona_virtual z ON z.id_zona = c.id_zona"
+            " JOIN ejecucion_video ev ON ev.id_ejecucion = c.id_ejecucion AND ev.id_video = z.id_video"
+            " JOIN video v ON v.id_video = z.id_video"
+            " JOIN clase_vehiculo cv ON cv.id_clase = c.id_clase"
+            " WHERE c.id_ejecucion = ? ORDER BY c.intervalo_inicio, ev.posicion, c.id_clase",
+            (id_ejecucion,)).fetchall()
+        ruta = Path(ruta)
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        with ruta.open("w", encoding="utf-8-sig", newline="") as archivo:
+            escritor = csv.writer(archivo, delimiter=SEPARADOR_CSV)
+            escritor.writerow(ENCABEZADO_CSV)
+            escritor.writerows(
+                (id_ejecucion, posicion, nombre, video, _decimal(inicio), _decimal(fin), CLASE_CSV[clase], cantidad)
+                for posicion, nombre, video, inicio, fin, clase, cantidad in filas)
+        registro.info("Ejecución %d exportada a %s (%d filas)", id_ejecucion, ruta, len(filas))
+        return len(filas)
+
     def cerrar(self) -> None:
         """Cierra la conexión con la base."""
         self._conexion.close()
@@ -197,3 +302,8 @@ class RepositorioSQLite:
         fila = self._conexion.execute("SELECT id_zona FROM zona_virtual WHERE id_video = ?",
                                       (id_video,)).fetchone()
         return None if fila is None else fila[0]
+
+
+def _decimal(segundos: float) -> str:
+    """RNF-10: número con coma decimal (20.5 → '20,5'; 10.0 → '10')."""
+    return f"{segundos:g}".replace(".", ",")

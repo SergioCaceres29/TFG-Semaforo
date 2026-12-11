@@ -1,24 +1,25 @@
 """Interfaz del operador (tkinter): barra lateral de módulos y panel de los 3 carriles.
 
-Esqueleto visual (adelanto del Sprint 0). Mientras no exista `GestorDemostracion`
-(HU-09), la demostración se alimenta con `SimuladorDemostracion`. Ambos publican los
-mismos mensajes de `modelos.py` en `InterfazPrincipal.cola`, así que conectar los
-planes reales no requiere cambiar la interfaz. El semáforo solo tiene sentido en la
-demostración: durante el análisis no hay plan (CLAUDE.md §6).
+El análisis (CU-02, HU-07) corre en un hilo aparte (`GestorEjecucion`) y publica sus mensajes en
+`InterfazPrincipal.cola`; la interfaz los lee con `after()` y solo muestra lo que recibe. La demostración (CU-06,
+HU-09) la reproduce `GestorDemostracion` a ritmo de `after()` y devuelve los mismos mensajes. La interfaz no decide
+nada: muestra los estados del plan elegido y las métricas que calcula `validacion.py` (RF-17). El semáforo solo tiene
+sentido en la demostración: durante el análisis no hay plan (CLAUDE.md §6).
 """
 
 from __future__ import annotations
 
 import ctypes
+import gc
 import logging
 import queue
-import random
 import tkinter as tk
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 
 from semaforo.modelos import (
     NUM_CARRILES,
@@ -26,23 +27,42 @@ from semaforo.modelos import (
     ActualizacionCarril,
     CambioFase,
     Clase,
+    CuadroCarril,
     ErrorConfiguracion,
     ErrorVideo,
     EstadoEjecucion,
     EstadoSemaforo,
     MensajeInterfaz,
+    MetricasPlan,
     ProgresoEjecucion,
     Parametros,
+    ResultadoAnalisis,
+    ResultadoValidacion,
+    TipoPlan,
     Zona,
 )
 from semaforo.nucleo import (
     ETIQUETAS_PARAMETROS,
     PARAMETROS_INICIALES,
+    RUTA_BASE_DATOS,
+    RUTA_EXPORTACIONES,
+    VELOCIDADES_DEMOSTRACION,
+    CarrilAnalisis,
+    DetalleEjecucion,
+    GestorDemostracion,
+    GestorEjecucion,
     GestorZonas,
+    Publicar,
     VideoCargado,
     cargar_video,
+    comparar_planes,
     configurar_parametros,
     crear_gestor_zonas,
+    detalle_ejecucion,
+    exportar_conteos,
+    listar_ejecuciones,
+    nombre_exportacion,
+    validar_ejecucion,
     validar_videos_carriles,
     vista_previa,
 )
@@ -50,14 +70,28 @@ from semaforo.nucleo import (
 registro = logging.getLogger(__name__)
 
 # --- Apariencia ----------------------------------------------------------------
-FUENTE = "Segoe UI"
+FUENTE_PREFERIDA = "Roboto"
+FUENTE_RESPALDO = "Segoe UI"
+FUENTE = FUENTE_RESPALDO
+"""Familia en uso: Roboto si está disponible al crear la ventana (instalada o en CARPETA_FUENTES)."""
+CARPETA_FUENTES = Path(__file__).parent / "fuentes"
+FR_PRIVATE = 0x10
+"""AddFontResourceExW: la fuente queda disponible solo para este proceso, sin instalarla en Windows."""
+TAM_TEXTO = 14
+"""Tamaño mínimo de todo texto de la interfaz (puntos)."""
+TAM_DESTACADO = 16
+TAM_CIFRA = 22
+TAM_TITULO = 22
 COLOR_FONDO = "#14161b"
 COLOR_BARRA = "#0d0f13"
 COLOR_TARJETA = "#1c1f26"
 COLOR_SUPERFICIE = "#252932"
 COLOR_SUPERFICIE_HOVER = "#2f3440"
 COLOR_TEXTO = "#e8eaf0"
-COLOR_TEXTO_SUAVE = "#8b93a5"
+COLOR_TEXTO_SUAVE = "#a9b1c2"
+COLOR_DESHABILITADO = "#5f6677"
+COLOR_INSTRUCCION = "#f2f5fa"
+"""Instrucciones al operador: casi blanco sobre una superficie más clara que la tarjeta."""
 COLOR_ACENTO = "#4f8cff"
 COLOR_ACENTO_HOVER = "#6b9fff"
 COLOR_CARCASA = "#0a0b0e"
@@ -103,25 +137,54 @@ DPI_BASE = 96
 RELACION_VIDEO = 16 / 9
 ANCHO_SEMAFORO = 64
 ALTO_SEMAFORO = 176
-ANCHO_BARRA_LATERAL = 230
+ANCHO_BARRA_LATERAL = 250
 TAMANO_VENTANA = "1500x860"
 TAMANO_MINIMO = (1200, 720)
 PERIODO_COLA_MS = 50
+ESPERA_CIERRE_SEG = 5.0
+"""Segundos que se espera al hilo del análisis al cerrar la ventana (antes de abandonarlo)."""
 
 # --- Editor de zonas (HU-02) -----------------------------------------------------
 FRACCION_PANTALLA_EDITOR = 0.75
 RADIO_VERTICE = 6
 GROSOR_ZONA = 2
 
-# --- Demostración (provisional, se reemplaza por GestorEjecucion) ---------------
+# --- Demostración (HU-09) ---------------------------------------------------------
 DEMO_TICK_MS = 100
-DEMO_PASO_SEG = 0.5
-DEMO_DURACION_SEG = 180.0
-DEMO_VERDE_SEG = 12.0
-DEMO_AMARILLO_SEG = 3.0
-DEMO_TICKS_POR_INTERVALO = 10
-DEMO_MAX_POR_CLASE = 6
-DEMO_SEMILLA = 2026
+"""Ritmo de la reproducción: cada tic avanza el plan DEMO_TICK_MS de reloj × la velocidad (×1 o ×2)."""
+ETIQUETA_PLAN = {TipoPlan.RECOMENDADO: "Recomendado", TipoPlan.FIJO: "Fijo"}
+METRICAS_COMPARACION = (("verde", "Verde sin demanda (s)"), ("espera", "Espera acumulada (veh·s)"))
+FILA_TOTAL = "total"
+
+ETIQUETA_ESTADO_EJECUCION = {
+    EstadoEjecucion.CREADA: "Creada",
+    EstadoEjecucion.EN_EJECUCION: "En ejecución",
+    EstadoEjecucion.FINALIZADA: "Finalizada",
+    EstadoEjecucion.ABORTADA: "Abortada",
+}
+Columnas = tuple[tuple[str, str, int], ...]
+"""Columnas de una tabla de Resultados: (clave, título, ancho en píxeles a 96 ppp)."""
+COLUMNAS_EJECUCIONES: Columnas = (
+    ("id", "N.º", 60), ("fecha", "Fecha y hora", 200), ("estado", "Estado", 130),
+    *((f"carril{p}", f"Video carril {p}", 220) for p in POSICIONES_CARRIL), ("modelo", "Modelo", 120),
+)
+COLUMNAS_CONTEOS: Columnas = (
+    ("intervalo", "Intervalo (s)", 150), ("carril", "Carril", 90),
+    *((clase.descripcion, ETIQUETA_CLASE[clase], 120) for clase in Clase), ("demanda", "Demanda", 120),
+)
+COLUMNAS_EVENTOS: Columnas = (
+    ("plan", "Plan", 150), ("inicio", "Inicio (s)", 120), ("carril", "Carril", 90),
+    ("estado", "Estado", 120), ("duracion", "Duración (s)", 140), ("demanda", "Demanda", 120),
+)
+COLUMNAS_VALIDACION: Columnas = (
+    ("carril", "Carril", 90), ("clase", "Clase", 130), ("automatico", "Automático", 150),
+    ("manual", "Manual", 130), ("error", "Error", 120), ("precision", "Precisión", 140),
+)
+META_PRECISION = 90.0
+"""RNF-02: precisión del conteo ≥ 90 % frente al conteo manual."""
+FILAS_TABLA_VALIDACION = 13
+FILAS_TABLA_EJECUCIONES = 5
+FILAS_TABLA_DETALLE = 10
 
 
 @dataclass(frozen=True)
@@ -130,39 +193,24 @@ class Modulo:
 
     clave: str
     titulo: str
-    descripcion: str
 
 
 MODULOS = (
-    Modulo("panel", "Panel de carriles", ""),
-    Modulo("videos", "Videos y zonas",
-           "Sprint 1 · HU-01, HU-02 — Carga de los tres mp4 (uno por carril) "
-           "y trazado de la zona virtual sobre el primer cuadro de cada video."),
-    Modulo("parametros", "Parámetros",
-           "Sprint 1 · RF-10 — Umbral de demanda, umbral de confianza, intervalo "
-           "de evaluación, verde mínimo, verde máximo y amarillo."),
-    Modulo("analisis", "Análisis",
-           "Sprint 2–3 · CU-02, HU-03, HU-04, HU-07 — Detección y conteo de los tres "
-           "videos (sin semáforo); se puede cancelar sin perder los conteos guardados. "
-           "Al terminar se generan los planes RECOMENDADO y FIJO (HU-05, HU-06)."),
-    Modulo("demostracion", "Demostración",
-           "Sprint 4 · CU-06, HU-09, RF-16, RF-17 — Reproducción del plan elegido: cada "
-           "video avanza en verde o amarillo y se detiene en rojo; comparación del "
-           "tiempo de verde sin demanda y la espera acumulada de ambos planes."),
-    Modulo("resultados", "Resultados",
-           "Sprint 1 · HU-08; Sprint 3 · RF-12; Cierre · RF-13 — Conteos por intervalo, "
-           "eventos de fase de cada plan y parámetros de cada ejecución."),
-    Modulo("validacion", "Validación",
-           "Cierre · RF-15 — Carga del conteo manual y cálculo de error y "
-           "precisión por carril y clase."),
-    Modulo("exportar", "Exportar CSV",
-           "Cierre · RF-14 — Exportación de los conteos a CSV (utf-8-sig)."),
+    Modulo("panel", "Panel de carriles"),  # videos, zonas, análisis y demostración (HU-01, HU-02, HU-07, HU-09)
+    Modulo("parametros", "Parámetros"),  # RF-10
+    Modulo("resultados", "Resultados"),  # HU-08, RF-12, RF-13, RF-14
+    Modulo("validacion", "Validación"),  # RF-15
 )
 
 
 def color_luz(luz: EstadoSemaforo, estado_actual: EstadoSemaforo) -> str:
     """RF-16: solo la luz del estado vigente se ve encendida."""
     return LUZ_ENCENDIDA[luz] if luz is estado_actual else LUZ_APAGADA[luz]
+
+
+def formatear_precision(precision: float | None) -> str:
+    """RF-15: precisión con un decimal y coma decimal; «—» si no está definida (sin conteo manual)."""
+    return "—" if precision is None else f"{precision:.1f} %".replace(".", ",")
 
 
 def formatear_tiempo(segundos: float) -> str:
@@ -189,71 +237,40 @@ def coordenadas_lienzo(vertices: list[tuple[float, float]] | tuple[tuple[int, in
     return [c for x, y in vertices for c in (origen_x + x * escala, origen_y + y * escala)]
 
 
-class SimuladorDemostracion:
-    """Fuente provisional de mensajes para mostrar la interfaz sin el motor real.
+def instruccion(padre: tk.Misc, texto: str) -> tk.Label:
+    """Indicación al operador, con más contraste que el resto del texto secundario."""
+    return tk.Label(padre, text=texto, font=(FUENTE, TAM_TEXTO), bg=COLOR_SUPERFICIE, fg=COLOR_INSTRUCCION,
+                    justify="left", anchor="w", padx=12, pady=8)
 
-    Rota el verde 1 → 2 → 3 con tiempos fijos y conteos aleatorios. NO aplica
-    RN-04..RN-08 ni RN-11: lo reemplaza `GestorDemostracion` (HU-09), que reproduce
-    los planes generados en HU-05 y HU-06.
+
+def registrar_fuentes(carpeta: Path = CARPETA_FUENTES) -> int:
+    """Carga las .ttf de la carpeta solo para este proceso (Windows), antes de crear la ventana.
+
+    Así Roboto se usa aunque no esté instalada en el equipo de la demostración. Devuelve cuántas cargó.
     """
+    gdi32 = getattr(getattr(ctypes, "windll", None), "gdi32", None)
+    if gdi32 is None:
+        return 0
+    return sum(bool(gdi32.AddFontResourceExW(str(ruta), FR_PRIVATE, 0)) for ruta in sorted(carpeta.glob("*.ttf")))
 
-    def __init__(self, duracion: float = DEMO_DURACION_SEG, semilla: int = DEMO_SEMILLA) -> None:
-        self._duracion = duracion
-        self._azar = random.Random(semilla)
-        self._n_tick = 0
-        self._ultimos_estados: dict[int, EstadoSemaforo] | None = None
 
-    @property
-    def marca_tiempo(self) -> float:
-        """Segundos de simulación."""
-        return min(self._n_tick * DEMO_PASO_SEG, self._duracion)
-
-    @property
-    def terminado(self) -> bool:
-        return self.marca_tiempo >= self._duracion
-
-    @staticmethod
-    def estados_en(marca_tiempo: float) -> dict[int, EstadoSemaforo]:
-        """Estados de los carriles en un instante del ciclo de demostración."""
-        vuelta, resto = divmod(marca_tiempo, DEMO_VERDE_SEG + DEMO_AMARILLO_SEG)
-        activo = POSICIONES_CARRIL[int(vuelta) % NUM_CARRILES]
-        estado_activo = EstadoSemaforo.VERDE if resto < DEMO_VERDE_SEG else EstadoSemaforo.AMARILLO
-        return {p: estado_activo if p == activo else EstadoSemaforo.ROJO for p in POSICIONES_CARRIL}
-
-    def avanzar(self) -> list[MensajeInterfaz]:
-        """Avanza un paso de simulación y devuelve los mensajes que publicaría el núcleo."""
-        self._n_tick += 1
-        t = self.marca_tiempo
-        mensajes: list[MensajeInterfaz] = []
-        estados = self.estados_en(t)
-        if estados != self._ultimos_estados:
-            mensajes.append(CambioFase(t, estados))
-            self._ultimos_estados = estados
-        if (self._n_tick - 1) % DEMO_TICKS_POR_INTERVALO == 0:
-            mensajes.extend(self._conteos_aleatorios())
-        estado = EstadoEjecucion.FINALIZADA if self.terminado else EstadoEjecucion.EN_EJECUCION
-        mensajes.append(ProgresoEjecucion(t, self._duracion, estado))
-        return mensajes
-
-    def _conteos_aleatorios(self) -> list[ActualizacionCarril]:
-        return [
-            ActualizacionCarril(p, {c: self._azar.randint(0, DEMO_MAX_POR_CLASE) for c in Clase})
-            for p in POSICIONES_CARRIL
-        ]
+def elegir_fuente(raiz: tk.Misc) -> str:
+    """Roboto si tkinter la encuentra; si no, la fuente del sistema."""
+    return FUENTE_PREFERIDA if FUENTE_PREFERIDA in tkfont.families(raiz) else FUENTE_RESPALDO
 
 
 class BotonPlano(tk.Button):
     """Botón plano con efecto al pasar el mouse; deshabilitado se ve gris."""
 
     def __init__(self, padre: tk.Misc, texto: str, comando: Callable[[], None],
-                 primario: bool = False) -> None:
+                 primario: bool = False, compacto: bool = False) -> None:
         self._fondo = COLOR_ACENTO if primario else COLOR_SUPERFICIE
         self._fondo_hover = COLOR_ACENTO_HOVER if primario else COLOR_SUPERFICIE_HOVER
         super().__init__(
-            padre, text=texto, command=comando, font=(FUENTE, 10, "bold" if primario else "normal"),
+            padre, text=texto, command=comando, font=(FUENTE, TAM_TEXTO, "bold" if primario else "normal"),
             bg=self._fondo, fg=COLOR_TEXTO, activebackground=self._fondo_hover,
-            activeforeground=COLOR_TEXTO, disabledforeground=COLOR_TEXTO_SUAVE,
-            relief="flat", bd=0, padx=14, pady=6, cursor="hand2",
+            activeforeground=COLOR_TEXTO, disabledforeground=COLOR_DESHABILITADO,
+            relief="flat", bd=0, padx=8 if compacto else 16, pady=8, cursor="hand2",
         )
         self.bind("<Enter>", lambda _evento: self._pintar(hover=True))
         self.bind("<Leave>", lambda _evento: self._pintar(hover=False))
@@ -351,18 +368,18 @@ class EditorZona(tk.Toplevel):
     def _crear_controles(self, nombre: str) -> None:
         fila = tk.Frame(self, bg=COLOR_FONDO)
         fila.pack(fill="x", pady=(12, 0))
-        tk.Label(fila, text="Nombre del carril", font=(FUENTE, 10), bg=COLOR_FONDO,
+        tk.Label(fila, text="Nombre del carril", font=(FUENTE, TAM_TEXTO), bg=COLOR_FONDO,
                  fg=COLOR_TEXTO).pack(side="left")
         self._nombre = tk.StringVar(self, value=nombre)
-        self.entrada_nombre = tk.Entry(fila, textvariable=self._nombre, font=(FUENTE, 10), width=24,
+        self.entrada_nombre = tk.Entry(fila, textvariable=self._nombre, font=(FUENTE, TAM_TEXTO), width=24,
                                        bg=COLOR_SUPERFICIE, fg=COLOR_TEXTO, insertbackground=COLOR_TEXTO,
                                        relief="flat")
         self.entrada_nombre.pack(side="left", padx=(10, 0), ipady=4)
         BotonPlano(fila, "Guardar zona", self.confirmar, primario=True).pack(side="right")
         BotonPlano(fila, "Cancelar", self.destroy).pack(side="right", padx=(0, 8))
         BotonPlano(fila, "Limpiar", self._limpiar).pack(side="right", padx=(0, 8))
-        tk.Label(self, text="Clic izquierdo: agregar o arrastrar vértice · Clic derecho: quitar vértice",
-                 font=(FUENTE, 9), bg=COLOR_FONDO, fg=COLOR_TEXTO_SUAVE).pack(anchor="w", pady=(8, 0))
+        instruccion(self, "Clic izquierdo: agregar o mover vértice · Clic derecho: quitar vértice").pack(
+            fill="x", pady=(10, 0))
 
     @property
     def nombre_carril(self) -> str:
@@ -453,6 +470,7 @@ class TarjetaCarril(tk.Frame):
         self._al_cambiar_video = al_cambiar_video
         self._nombres_otros_carriles = nombres_otros_carriles
         self._imagen: tk.PhotoImage | None = None
+        self._cuadro_analisis: bytes | None = None
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
         self._crear_encabezado()
@@ -465,9 +483,9 @@ class TarjetaCarril(tk.Frame):
         encabezado = tk.Frame(self, bg=COLOR_TARJETA)
         encabezado.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         self._etiqueta_titulo = tk.Label(encabezado, text=f"Carril {self.posicion}",
-                                         font=(FUENTE, 13, "bold"), bg=COLOR_TARJETA, fg=COLOR_TEXTO)
+                                         font=(FUENTE, TAM_DESTACADO, "bold"), bg=COLOR_TARJETA, fg=COLOR_TEXTO)
         self._etiqueta_titulo.pack(side="left")
-        self._etiqueta_estado = tk.Label(encabezado, font=(FUENTE, 9, "bold"), bg=COLOR_SUPERFICIE,
+        self._etiqueta_estado = tk.Label(encabezado, font=(FUENTE, TAM_TEXTO, "bold"), bg=COLOR_SUPERFICIE,
                                          padx=10, pady=2)
         self._etiqueta_estado.pack(side="right")
 
@@ -486,13 +504,12 @@ class TarjetaCarril(tk.Frame):
     def _crear_datos_archivo(self) -> None:
         fila = tk.Frame(self, bg=COLOR_TARJETA)
         fila.grid(row=2, column=0, sticky="ew", pady=(8, 0))
-        self._etiqueta_ruta = tk.Label(fila, text="Ningún archivo seleccionado", font=(FUENTE, 8),
+        self._etiqueta_ruta = tk.Label(fila, text="Ningún archivo seleccionado", font=(FUENTE, TAM_TEXTO),
                                        bg=COLOR_TARJETA, fg=COLOR_TEXTO_SUAVE, anchor="w")
         self._etiqueta_ruta.pack(fill="x")
-        self._etiqueta_metadatos = tk.Label(fila, text="", font=(FUENTE, 8, "bold"),
+        self._etiqueta_metadatos = tk.Label(fila, text="", font=(FUENTE, TAM_TEXTO, "bold"),
                                             bg=COLOR_TARJETA, fg=COLOR_TEXTO, anchor="w")
         self._etiqueta_metadatos.pack(fill="x")
-        fila.bind("<Configure>", lambda e: self._etiqueta_ruta.configure(wraplength=e.width))
 
     def _crear_conteos(self) -> None:
         fila = tk.Frame(self, bg=COLOR_TARJETA)
@@ -500,29 +517,29 @@ class TarjetaCarril(tk.Frame):
         self._valores: dict[str, tk.Label] = {}
         etiquetas = [*ETIQUETA_CLASE.values(), "Demanda"]
         for i, nombre in enumerate(etiquetas):
-            fila.columnconfigure(i, weight=1, uniform="conteo")
-            celda = tk.Frame(fila, bg=COLOR_SUPERFICIE, padx=8, pady=6)
-            celda.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0))
-            tk.Label(celda, text=nombre, font=(FUENTE, 8), bg=COLOR_SUPERFICIE,
-                     fg=COLOR_TEXTO_SUAVE).pack(anchor="w")
-            valor = tk.Label(celda, text="—", font=(FUENTE, 15, "bold"), bg=COLOR_SUPERFICIE,
+            fila.columnconfigure(i % 2, weight=1, uniform="conteo")
+            celda = tk.Frame(fila, bg=COLOR_SUPERFICIE, padx=10, pady=4)
+            celda.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0 if i % 2 == 0 else 6, 0),
+                       pady=(0 if i < 2 else 6, 0))
+            tk.Label(celda, text=nombre, font=(FUENTE, TAM_TEXTO), bg=COLOR_SUPERFICIE,
+                     fg=COLOR_TEXTO_SUAVE).pack(side="left")
+            valor = tk.Label(celda, text="—", font=(FUENTE, TAM_DESTACADO, "bold"), bg=COLOR_SUPERFICIE,
                              fg=COLOR_TEXTO)
-            valor.pack(anchor="w")
+            valor.pack(side="right")
             self._valores[nombre] = valor
 
     def _crear_acciones(self) -> None:
         fila = tk.Frame(self, bg=COLOR_TARJETA)
         fila.grid(row=4, column=0, sticky="ew", pady=(12, 0))
-        BotonPlano(fila, "Elegir mp4", self._abrir_dialogo).pack(side="left")
-        self.boton_cargar = BotonPlano(fila, "Cargar", self.cargar_video, primario=True)
+        self.boton_elegir = BotonPlano(fila, "Elegir mp4", self._abrir_dialogo, compacto=True)
+        self.boton_cargar = BotonPlano(fila, "Cargar", self.cargar_video, primario=True, compacto=True)
         self.boton_cargar.habilitar(False)
-        self.boton_cargar.pack(side="left", padx=(8, 0))
-        fila_zona = tk.Frame(self, bg=COLOR_TARJETA)
-        fila_zona.grid(row=5, column=0, sticky="ew", pady=(8, 0))
-        self.boton_zona = BotonPlano(fila_zona, "Trazar zona", self.abrir_editor_zona)
-        self.boton_zona.pack(side="left")
-        self.boton_eliminar_zona = BotonPlano(fila_zona, "Eliminar zona", self.eliminar_zona)
-        self.boton_eliminar_zona.pack(side="left", padx=(8, 0))
+        self.boton_zona = BotonPlano(fila, "Trazar zona", self.abrir_editor_zona, compacto=True)
+        self.boton_eliminar_zona = BotonPlano(fila, "Quitar zona", self.eliminar_zona, compacto=True)
+        botones = (self.boton_elegir, self.boton_cargar, self.boton_zona, self.boton_eliminar_zona)
+        for i, boton in enumerate(botones):
+            fila.columnconfigure(i, weight=1)
+            boton.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0))
         self._mostrar_zona()
 
     @property
@@ -537,6 +554,15 @@ class TarjetaCarril(tk.Frame):
     def texto_metadatos(self) -> str:
         return self._etiqueta_metadatos.cget("text")
 
+    @property
+    def cuadro_analisis(self) -> bytes | None:
+        """HU-07: último cuadro anotado del análisis (PPM), o None si se muestra el primer cuadro."""
+        return self._cuadro_analisis
+
+    def valor_conteo(self, nombre: str) -> str:
+        """Texto de la celda de conteo «Autos», «Motos», «Camiones» o «Demanda»."""
+        return self._valores[nombre].cget("text")
+
     def _abrir_dialogo(self) -> None:
         seleccion = filedialog.askopenfilename(
             title=f"Video del carril {self.posicion}", filetypes=[("Video MP4", "*.mp4")],
@@ -547,7 +573,7 @@ class TarjetaCarril(tk.Frame):
     def seleccionar_archivo(self, ruta: Path) -> None:
         """HU-01 CA-01: muestra la ruta elegida y habilita la carga."""
         self.ruta_video = ruta
-        self._etiqueta_ruta.configure(text=str(ruta))
+        self._etiqueta_ruta.configure(text=str(ruta), anchor="e")  # si no entra, se ve el nombre del archivo
         self.boton_cargar.habilitar(True)
         self._descartar_video()
 
@@ -611,6 +637,7 @@ class TarjetaCarril(tk.Frame):
         self._mostrar_zona()
 
     def _mostrar_zona(self) -> None:
+        self._cuadro_analisis = None
         nombre = f" · {self.zona.nombre_carril}" if self.zona else ""
         self._etiqueta_titulo.configure(text=f"Carril {self.posicion}{nombre}")
         self.boton_zona.configure(text="Editar zona" if self.zona else "Trazar zona")
@@ -618,12 +645,30 @@ class TarjetaCarril(tk.Frame):
         self.boton_eliminar_zona.habilitar(self.zona is not None)
         self._dibujar_video()
 
+    def _rectangulo(self) -> tuple[int, int, int, int]:
+        """Rectángulo del lienzo que ocupa el video, con la relación real del video cargado."""
+        relacion = (self.video.metadatos.ancho / self.video.metadatos.alto
+                    if self.video is not None else RELACION_VIDEO)
+        return rectangulo_video(self._lienzo_video.winfo_width(), self._lienzo_video.winfo_height(), relacion)
+
+    def tamano_video(self) -> tuple[int, int]:
+        """RF-09: ancho × alto disponibles para el cuadro anotado del análisis."""
+        x1, y1, x2, y2 = self._rectangulo()
+        return x2 - x1, y2 - y1
+
+    def mostrar_cuadro(self, ppm: bytes) -> None:
+        """HU-07 CA-01..CA-03: muestra el cuadro anotado (cajas, zona y conteo) que llega del análisis."""
+        self._cuadro_analisis = ppm
+        self._dibujar_video()
+
     def _dibujar_video(self) -> None:
         lienzo = self._lienzo_video
         lienzo.delete("all")
-        relacion = (self.video.metadatos.ancho / self.video.metadatos.alto
-                    if self.video is not None else RELACION_VIDEO)
-        x1, y1, x2, y2 = rectangulo_video(lienzo.winfo_width(), lienzo.winfo_height(), relacion)
+        x1, y1, x2, y2 = self._rectangulo()
+        if self.video is not None and self._cuadro_analisis is not None:
+            self._imagen = tk.PhotoImage(master=self, data=self._cuadro_analisis, format="ppm")
+            lienzo.create_image((x1 + x2) / 2, (y1 + y2) / 2, image=self._imagen)
+            return
         if self.video is not None and x2 - x1 > 1 and y2 - y1 > 1:
             ppm = vista_previa(self.video.primer_cuadro, x2 - x1, y2 - y1)
             self._imagen = tk.PhotoImage(master=self, data=ppm, format="ppm")
@@ -639,10 +684,10 @@ class TarjetaCarril(tk.Frame):
             titulo, detalle = "Sin video", "Elegí el mp4 de este carril"
         else:
             titulo, detalle = self.ruta_video.name, "Presioná «Cargar» para ver el primer cuadro"
-        lienzo.create_text(centro_x, centro_y - 10, text=titulo, fill=COLOR_TEXTO,
-                           font=(FUENTE, 11, "bold"), width=max(x2 - x1 - 20, 1))
-        lienzo.create_text(centro_x, centro_y + 14, text=detalle, fill=COLOR_TEXTO_SUAVE,
-                           font=(FUENTE, 9))
+        lienzo.create_text(centro_x, centro_y - 14, text=titulo, fill=COLOR_TEXTO,
+                           font=(FUENTE, TAM_DESTACADO, "bold"), width=max(x2 - x1 - 20, 1))
+        lienzo.create_text(centro_x, centro_y + 18, text=detalle, fill=COLOR_INSTRUCCION,
+                           font=(FUENTE, TAM_TEXTO), width=max(x2 - x1 - 20, 1), justify="center")
 
     def mostrar_estado(self, estado: EstadoSemaforo) -> None:
         """HU-09 CA-02: refleja el estado del carril en el semáforo, la etiqueta y el borde."""
@@ -650,6 +695,24 @@ class TarjetaCarril(tk.Frame):
         self.semaforo.mostrar_estado(estado)
         self._etiqueta_estado.configure(text=estado.value, fg=color)
         self.configure(highlightbackground=color if estado is EstadoSemaforo.VERDE else COLOR_TARJETA)
+
+    def modo_analisis(self, activo: bool) -> None:
+        """HU-07: durante el análisis no hay semáforo (CLAUDE.md §6) ni se cambian videos o zonas."""
+        if activo:
+            self.semaforo.grid_remove()
+            self._etiqueta_estado.configure(text="ANÁLISIS", fg=COLOR_ACENTO)
+            self.configure(highlightbackground=COLOR_TARJETA)
+        else:
+            self.semaforo.grid()
+            self.mostrar_estado(EstadoSemaforo.ROJO)
+        self.habilitar_edicion(not activo)
+
+    def habilitar_edicion(self, habilitado: bool) -> None:
+        """Durante el análisis y la demostración no se cambian el video ni la zona del carril."""
+        self.boton_elegir.habilitar(habilitado)
+        self.boton_cargar.habilitar(habilitado and self.ruta_video is not None)
+        self.boton_zona.habilitar(habilitado and self.video is not None)
+        self.boton_eliminar_zona.habilitar(habilitado and self.zona is not None)
 
     def mostrar_conteo(self, actualizacion: ActualizacionCarril) -> None:
         """RF-09 (HU-07 CA-02), HU-09 CA-02: conteo vigente por clase y demanda total del carril."""
@@ -661,16 +724,25 @@ class TarjetaCarril(tk.Frame):
 class InterfazPrincipal(tk.Tk):
     """Ventana principal del operador (CU-01, CU-02, CU-03, CU-06)."""
 
-    def __init__(self, gestor_zonas: GestorZonas | None = None) -> None:
+    def __init__(self, gestor_zonas: GestorZonas | None = None,
+                 fabrica_ejecucion: Callable[[Publicar], GestorEjecucion] | None = None,
+                 ruta_base: Path | str = RUTA_BASE_DATOS) -> None:
         super().__init__()
-        self._gestor_zonas = gestor_zonas or crear_gestor_zonas()
+        global FUENTE
+        FUENTE = elegir_fuente(self)
+        self.option_add("*Font", (FUENTE, TAM_TEXTO))
+        self._ruta_base = ruta_base
+        self._gestor_zonas = gestor_zonas or crear_gestor_zonas(ruta_base)
+        self._fabrica_ejecucion = fabrica_ejecucion or (lambda publicar: GestorEjecucion(publicar, ruta_base))
+        self._gestor_ejecucion: GestorEjecucion | None = None
+        self._demostracion = GestorDemostracion(ruta_base)
+        self.id_ejecucion: int | None = None
         self.title("Semáforo inteligente · Cambyreta")
         self.geometry(TAMANO_VENTANA)
         self.minsize(*TAMANO_MINIMO)
         self.configure(bg=COLOR_FONDO)
         self.escala = self.winfo_fpixels("1i") / DPI_BASE
         self.cola: queue.Queue[MensajeInterfaz] = queue.Queue()
-        self._simulador: SimuladorDemostracion | None = None
         self._duracion_comun: float | None = None
         self._tick_pendiente: str | None = None
         self._configurar_estilos()
@@ -687,29 +759,42 @@ class InterfazPrincipal(tk.Tk):
         estilo.configure("Semaforo.Horizontal.TProgressbar", troughcolor=COLOR_SUPERFICIE,
                          background=COLOR_ACENTO, bordercolor=COLOR_SUPERFICIE,
                          lightcolor=COLOR_ACENTO, darkcolor=COLOR_ACENTO,
-                         thickness=round(6 * self.escala))
+                         thickness=round(8 * self.escala))
+        estilo.configure("Semaforo.Treeview", background=COLOR_TARJETA, fieldbackground=COLOR_TARJETA,
+                         foreground=COLOR_TEXTO, bordercolor=COLOR_SUPERFICIE, font=(FUENTE, TAM_TEXTO),
+                         rowheight=round(34 * self.escala))
+        estilo.map("Semaforo.Treeview", background=[("selected", COLOR_ACENTO)],
+                   foreground=[("selected", COLOR_TEXTO)])
+        estilo.configure("Semaforo.Treeview.Heading", background=COLOR_SUPERFICIE, foreground=COLOR_TEXTO,
+                         bordercolor=COLOR_SUPERFICIE, relief="flat", font=(FUENTE, TAM_TEXTO, "bold"))
+        estilo.map("Semaforo.Treeview.Heading", background=[("active", COLOR_SUPERFICIE_HOVER)])
+        estilo.configure("Vertical.TScrollbar", background=COLOR_SUPERFICIE, troughcolor=COLOR_TARJETA,
+                         bordercolor=COLOR_TARJETA, arrowcolor=COLOR_TEXTO_SUAVE, lightcolor=COLOR_SUPERFICIE,
+                         darkcolor=COLOR_SUPERFICIE)
+        estilo.map("Vertical.TScrollbar", background=[("active", COLOR_SUPERFICIE_HOVER)])
+        estilo.configure("Semaforo.TNotebook", background=COLOR_FONDO, borderwidth=0)
+        estilo.configure("Semaforo.TNotebook.Tab", background=COLOR_SUPERFICIE, foreground=COLOR_TEXTO_SUAVE,
+                         padding=(18, 8), font=(FUENTE, TAM_TEXTO))
+        estilo.map("Semaforo.TNotebook.Tab", background=[("selected", COLOR_TARJETA)],
+                   foreground=[("selected", COLOR_TEXTO)])
 
     def _crear_barra_lateral(self) -> None:
         barra = tk.Frame(self, bg=COLOR_BARRA, width=round(ANCHO_BARRA_LATERAL * self.escala))
         barra.pack(side="left", fill="y")
         barra.pack_propagate(False)
-        tk.Label(barra, text="Semáforo", font=(FUENTE, 17, "bold"), bg=COLOR_BARRA,
-                 fg=COLOR_TEXTO).pack(anchor="w", padx=22, pady=(24, 0))
-        tk.Label(barra, text="Ruta 14 · Cambyreta", font=(FUENTE, 9), bg=COLOR_BARRA,
-                 fg=COLOR_TEXTO_SUAVE).pack(anchor="w", padx=22, pady=(0, 24))
+        tk.Label(barra, text="Semáforo", font=(FUENTE, TAM_TITULO, "bold"), bg=COLOR_BARRA,
+                 fg=COLOR_TEXTO).pack(anchor="w", padx=22, pady=(24, 24))
         self._entradas_menu: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
         for modulo in MODULOS:
             self._crear_entrada_menu(barra, modulo)
-        tk.Label(barra, text="Prototipo · TFG UNAE", font=(FUENTE, 8), bg=COLOR_BARRA,
-                 fg=COLOR_TEXTO_SUAVE).pack(side="bottom", anchor="w", padx=22, pady=18)
 
     def _crear_entrada_menu(self, barra: tk.Frame, modulo: Modulo) -> None:
         entrada = tk.Frame(barra, bg=COLOR_BARRA, cursor="hand2")
         entrada.pack(fill="x", padx=10, pady=1)
         indicador = tk.Frame(entrada, bg=COLOR_BARRA, width=3)
         indicador.pack(side="left", fill="y")
-        texto = tk.Label(entrada, text=modulo.titulo, font=(FUENTE, 10), bg=COLOR_BARRA,
-                         fg=COLOR_TEXTO_SUAVE, anchor="w", padx=12, pady=9)
+        texto = tk.Label(entrada, text=modulo.titulo, font=(FUENTE, TAM_TEXTO), bg=COLOR_BARRA,
+                         fg=COLOR_TEXTO_SUAVE, anchor="w", padx=12, pady=10)
         texto.pack(side="left", fill="x", expand=True)
         for widget in (entrada, texto):
             widget.bind("<Button-1>", lambda _e, clave=modulo.clave: self.mostrar_vista(clave))
@@ -722,13 +807,13 @@ class InterfazPrincipal(tk.Tk):
         contenido.pack(side="left", fill="both", expand=True)
         encabezado = tk.Frame(contenido, bg=COLOR_FONDO)
         encabezado.pack(fill="x", pady=(0, 16))
-        self._titulo_vista = tk.Label(encabezado, font=(FUENTE, 18, "bold"), bg=COLOR_FONDO,
+        self._titulo_vista = tk.Label(encabezado, font=(FUENTE, TAM_TITULO, "bold"), bg=COLOR_FONDO,
                                       fg=COLOR_TEXTO)
         self._titulo_vista.pack(side="left")
-        tk.Label(encabezado, text="Demostración provisional con tiempos fijos · los planes "
-                                  "reales llegan con HU-05, HU-06 y HU-09",
-                 font=(FUENTE, 9), bg=COLOR_FONDO, fg=COLOR_TEXTO_SUAVE).pack(side="left", padx=18)
-        self._etiqueta_ejecucion = tk.Label(encabezado, font=(FUENTE, 9, "bold"),
+        self._etiqueta_plan_listo = tk.Label(encabezado, text="Sin ejecución analizada", font=(FUENTE, TAM_TEXTO),
+                                             bg=COLOR_FONDO, fg=COLOR_TEXTO_SUAVE)
+        self._etiqueta_plan_listo.pack(side="left", padx=18)
+        self._etiqueta_ejecucion = tk.Label(encabezado, font=(FUENTE, TAM_TEXTO, "bold"),
                                             bg=COLOR_SUPERFICIE, padx=12, pady=4)
         self._etiqueta_ejecucion.pack(side="right")
         apilado = tk.Frame(contenido, bg=COLOR_FONDO)
@@ -738,10 +823,9 @@ class InterfazPrincipal(tk.Tk):
         self._vistas: dict[str, tk.Frame] = {
             "panel": self._crear_vista_panel(apilado),
             "parametros": self._crear_vista_parametros(apilado),
+            "resultados": self._crear_vista_resultados(apilado),
+            "validacion": self._crear_vista_validacion(apilado),
         }
-        for modulo in MODULOS:
-            if modulo.clave not in self._vistas:
-                self._vistas[modulo.clave] = self._crear_vista_pendiente(apilado, modulo)
         for vista in self._vistas.values():
             vista.grid(row=0, column=0, sticky="nsew")
 
@@ -758,48 +842,100 @@ class InterfazPrincipal(tk.Tk):
             self.tarjetas[posicion] = tarjeta
         self._crear_barra_control(vista).grid(row=1, column=0, columnspan=NUM_CARRILES,
                                               sticky="ew", pady=(16, 0))
+        self._crear_panel_comparacion(vista).grid(row=2, column=0, columnspan=NUM_CARRILES,
+                                                  sticky="ew", pady=(12, 0))
         return vista
 
     def _crear_barra_control(self, padre: tk.Frame) -> tk.Frame:
         barra = tk.Frame(padre, bg=COLOR_TARJETA, padx=16, pady=12)
-        self.boton_iniciar = BotonPlano(barra, "▶  Iniciar demostración", self._iniciar_demo,
-                                        primario=True)
-        self.boton_iniciar.pack(side="left")
-        self._boton_pausar = BotonPlano(barra, "⏸  Pausar", self.alternar_pausa)
-        self._boton_pausar.pack(side="left", padx=(8, 0))
-        self._boton_detener = BotonPlano(barra, "■  Detener", self.detener_demo)
-        self._boton_detener.pack(side="left", padx=(8, 0))
-        self._etiqueta_tiempo = tk.Label(barra, text="00:00 / 00:00", font=(FUENTE, 11, "bold"),
+        fila_analisis = tk.Frame(barra, bg=COLOR_TARJETA)
+        fila_analisis.pack(fill="x")
+        self.boton_analizar = BotonPlano(fila_analisis, "◉  Iniciar análisis", self.iniciar_analisis,
+                                         primario=True)
+        self.boton_analizar.pack(side="left")
+        self.boton_cancelar_analisis = BotonPlano(fila_analisis, "✕  Cancelar análisis", self.cancelar_analisis)
+        self.boton_cancelar_analisis.pack(side="left", padx=(8, 0))
+        self._etiqueta_tiempo = tk.Label(fila_analisis, text="00:00 / 00:00", font=(FUENTE, TAM_DESTACADO, "bold"),
                                          bg=COLOR_TARJETA, fg=COLOR_TEXTO)
         self._etiqueta_tiempo.pack(side="right")
-        self._progreso = ttk.Progressbar(barra, style="Semaforo.Horizontal.TProgressbar",
+        self._progreso = ttk.Progressbar(fila_analisis, style="Semaforo.Horizontal.TProgressbar",
                                          length=round(200 * self.escala), maximum=1.0)
         self._progreso.pack(side="right", padx=(0, 14))
+        self._crear_fila_demostracion(barra).pack(fill="x", pady=(10, 0))
         self._actualizar_botones(EstadoReproduccion.SIN_INICIAR)
         return barra
+
+    def _crear_fila_demostracion(self, padre: tk.Frame) -> tk.Frame:
+        """HU-09 CA-03, CA-04: plan a reproducir, controles de reproducción y velocidad."""
+        fila = tk.Frame(padre, bg=COLOR_TARJETA)
+        tk.Label(fila, text="Plan", font=(FUENTE, TAM_TEXTO), bg=COLOR_TARJETA, fg=COLOR_TEXTO_SUAVE).pack(side="left")
+        self._plan = tk.StringVar(self, value=TipoPlan.RECOMENDADO.value)
+        self._opciones_plan: list[tk.Radiobutton] = []
+        for tipo, texto in ETIQUETA_PLAN.items():
+            opcion = tk.Radiobutton(fila, text=texto, value=tipo.value, variable=self._plan, font=(FUENTE, TAM_TEXTO),
+                                    bg=COLOR_TARJETA, fg=COLOR_TEXTO, selectcolor=COLOR_SUPERFICIE,
+                                    activebackground=COLOR_TARJETA, activeforeground=COLOR_TEXTO,
+                                    disabledforeground=COLOR_DESHABILITADO, highlightthickness=0)
+            opcion.pack(side="left", padx=(8, 0))
+            self._opciones_plan.append(opcion)
+        self.boton_iniciar = BotonPlano(fila, "▶  Iniciar demostración", self.iniciar_demostracion,
+                                        primario=True)
+        self.boton_iniciar.pack(side="left", padx=(16, 0))
+        self._boton_pausar = BotonPlano(fila, "⏸  Pausar", self.alternar_pausa)
+        self._boton_pausar.pack(side="left", padx=(8, 0))
+        self._boton_detener = BotonPlano(fila, "■  Detener", self.detener_demo)
+        self._boton_detener.pack(side="left", padx=(8, 0))
+        self.boton_velocidad = BotonPlano(fila, "×1", self.alternar_velocidad)
+        self.boton_velocidad.pack(side="left", padx=(8, 0))
+        return fila
+
+    def _crear_panel_comparacion(self, padre: tk.Frame) -> tk.Frame:
+        """HU-09 CA-05 / RF-17: métricas de ambos planes por carril y en total (menor es mejor)."""
+        panel = tk.Frame(padre, bg=COLOR_TARJETA, padx=16, pady=10)
+        tk.Label(panel, text="Comparación de planes", font=(FUENTE, TAM_DESTACADO, "bold"), bg=COLOR_TARJETA,
+                 fg=COLOR_TEXTO).grid(row=1, column=0, rowspan=2, sticky="w", padx=(0, 12))
+        # Carriles y total en columnas (un par Recomendado/Fijo por cada uno) y las dos métricas en filas: la tabla
+        # queda baja para no quitarle alto al video de las tarjetas.
+        grupos: list[tuple[int | str, str]] = [(p, f"Carril {p}") for p in POSICIONES_CARRIL]
+        grupos.append((FILA_TOTAL, "Total"))
+        self.celdas_comparacion: dict[tuple[int | str, str, TipoPlan], tk.Label] = {}
+        for g, (clave, texto) in enumerate(grupos):
+            negrita = "bold" if clave == FILA_TOTAL else "normal"
+            columna = 1 + 2 * g
+            tk.Label(panel, text=texto, font=(FUENTE, TAM_TEXTO, "bold"), bg=COLOR_TARJETA,
+                     fg=COLOR_TEXTO).grid(row=1, column=columna, columnspan=2, padx=10)
+            for j, tipo in enumerate(TipoPlan):
+                tk.Label(panel, text=ETIQUETA_PLAN[tipo], font=(FUENTE, TAM_TEXTO), bg=COLOR_TARJETA,
+                         fg=COLOR_TEXTO_SUAVE).grid(row=2, column=columna + j, padx=10)
+                for n, (metrica, _) in enumerate(METRICAS_COMPARACION, start=3):
+                    celda = tk.Label(panel, text="—", font=(FUENTE, TAM_TEXTO, negrita), bg=COLOR_TARJETA,
+                                     fg=COLOR_TEXTO)
+                    celda.grid(row=n, column=columna + j, padx=10)
+                    self.celdas_comparacion[(clave, metrica, tipo)] = celda
+        for n, (_, titulo) in enumerate(METRICAS_COMPARACION, start=3):
+            tk.Label(panel, text=titulo, font=(FUENTE, TAM_TEXTO), bg=COLOR_TARJETA, fg=COLOR_TEXTO,
+                     anchor="w").grid(row=n, column=0, sticky="w", padx=(0, 12))
+        return panel
 
     def _crear_vista_parametros(self, padre: tk.Frame) -> tk.Frame:
         """RF-10: formulario con los seis parámetros de la ejecución."""
         vista = tk.Frame(padre, bg=COLOR_FONDO)
         tarjeta = tk.Frame(vista, bg=COLOR_TARJETA, padx=28, pady=24)
         tarjeta.pack(anchor="nw")
-        tk.Label(tarjeta, text="Se aplican a la próxima ejecución.", font=(FUENTE, 10),
-                 bg=COLOR_TARJETA, fg=COLOR_TEXTO_SUAVE).grid(row=0, column=0, columnspan=2,
-                                                              sticky="w", pady=(0, 14))
         self.campos_parametros: dict[str, tk.Entry] = {}
         for fila, (campo, etiqueta) in enumerate(ETIQUETAS_PARAMETROS.items(), start=1):
-            tk.Label(tarjeta, text=etiqueta, font=(FUENTE, 10), bg=COLOR_TARJETA,
+            tk.Label(tarjeta, text=etiqueta, font=(FUENTE, TAM_TEXTO), bg=COLOR_TARJETA,
                      fg=COLOR_TEXTO).grid(row=fila, column=0, sticky="w", pady=4, padx=(0, 18))
-            entrada = tk.Entry(tarjeta, width=10, font=(FUENTE, 10), bg=COLOR_SUPERFICIE,
+            entrada = tk.Entry(tarjeta, width=8, font=(FUENTE, TAM_TEXTO), bg=COLOR_SUPERFICIE,
                                fg=COLOR_TEXTO, insertbackground=COLOR_TEXTO, relief="flat")
-            entrada.grid(row=fila, column=1, sticky="w", pady=4, ipady=3)
+            entrada.grid(row=fila, column=1, sticky="w", pady=5, ipady=5)
             self.campos_parametros[campo] = entrada
         acciones = tk.Frame(tarjeta, bg=COLOR_TARJETA)
         acciones.grid(row=len(ETIQUETAS_PARAMETROS) + 1, column=0, columnspan=2, sticky="w",
                       pady=(16, 0))
         BotonPlano(acciones, "Guardar parámetros", self.guardar_parametros,
                    primario=True).pack(side="left")
-        self._estado_parametros = tk.Label(acciones, font=(FUENTE, 9), bg=COLOR_TARJETA,
+        self._estado_parametros = tk.Label(acciones, font=(FUENTE, TAM_TEXTO), bg=COLOR_TARJETA,
                                            fg=COLOR_TEXTO_SUAVE)
         self._estado_parametros.pack(side="left", padx=14)
         self._parametros = PARAMETROS_INICIALES
@@ -829,24 +965,225 @@ class InterfazPrincipal(tk.Tk):
             entrada.delete(0, "end")
             entrada.insert(0, str(getattr(parametros, campo)))
 
-    def _crear_vista_pendiente(self, padre: tk.Frame, modulo: Modulo) -> tk.Frame:
+    def _crear_vista_resultados(self, padre: tk.Frame) -> tk.Frame:
+        """CU-03: ejecuciones guardadas y, de la elegida, parámetros y videos (RF-13), conteos (HU-08) y eventos de
+        fase de ambos planes (RF-12). Solo lectura."""
         vista = tk.Frame(padre, bg=COLOR_FONDO)
-        tarjeta = tk.Frame(vista, bg=COLOR_TARJETA, padx=28, pady=24)
-        tarjeta.pack(fill="x", anchor="n")
-        tk.Label(tarjeta, text="Módulo en desarrollo", font=(FUENTE, 9, "bold"), bg=COLOR_TARJETA,
-                 fg=LUZ_ENCENDIDA[EstadoSemaforo.AMARILLO]).pack(anchor="w")
-        tk.Label(tarjeta, text=modulo.titulo, font=(FUENTE, 15, "bold"), bg=COLOR_TARJETA,
-                 fg=COLOR_TEXTO).pack(anchor="w", pady=(6, 4))
-        tk.Label(tarjeta, text=modulo.descripcion, font=(FUENTE, 10), bg=COLOR_TARJETA,
-                 fg=COLOR_TEXTO_SUAVE, justify="left",
-                 wraplength=round(720 * self.escala)).pack(anchor="w")
+        vista.columnconfigure(1, weight=1)
+        vista.rowconfigure(1, weight=1)
+        lista = tk.Frame(vista, bg=COLOR_TARJETA, padx=16, pady=12)
+        lista.grid(row=0, column=0, columnspan=2, sticky="ew")
+        encabezado = tk.Frame(lista, bg=COLOR_TARJETA)
+        encabezado.pack(fill="x", pady=(0, 8))
+        tk.Label(encabezado, text="Ejecuciones guardadas", font=(FUENTE, TAM_DESTACADO, "bold"), bg=COLOR_TARJETA,
+                 fg=COLOR_TEXTO).pack(side="left")
+        BotonPlano(encabezado, "⟳  Actualizar", self.actualizar_resultados).pack(side="right")
+        BotonPlano(encabezado, "⤓  Exportar CSV", self.exportar_csv).pack(side="right", padx=(0, 8))
+        self.tabla_ejecuciones = self._crear_tabla(lista, COLUMNAS_EJECUCIONES, FILAS_TABLA_EJECUCIONES)
+        self.tabla_ejecuciones.bind("<<TreeviewSelect>>", lambda _evento: self._mostrar_detalle_seleccionado())
+
+        tarjeta = tk.Frame(vista, bg=COLOR_TARJETA, padx=20, pady=14)
+        tarjeta.grid(row=1, column=0, sticky="nsw", pady=(12, 0), padx=(0, 12))
+        tk.Label(tarjeta, text="Parámetros de la ejecución", font=(FUENTE, TAM_DESTACADO, "bold"), bg=COLOR_TARJETA,
+                 fg=COLOR_TEXTO).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        filas = [("fecha_hora", "Fecha y hora"), ("estado", "Estado"), ("version_modelo", "Versión del modelo"),
+                 *((f"video_{p}", f"Video carril {p}") for p in POSICIONES_CARRIL), *ETIQUETAS_PARAMETROS.items()]
+        self.textos_resultado: dict[str, tk.Label] = {}
+        for fila, (campo, etiqueta) in enumerate(filas, start=1):
+            tk.Label(tarjeta, text=etiqueta, font=(FUENTE, TAM_TEXTO), bg=COLOR_TARJETA,
+                     fg=COLOR_TEXTO_SUAVE).grid(row=fila, column=0, sticky="w", pady=2, padx=(0, 16))
+            valor = tk.Label(tarjeta, text="—", font=(FUENTE, TAM_TEXTO, "bold"), bg=COLOR_TARJETA, fg=COLOR_TEXTO)
+            valor.grid(row=fila, column=1, sticky="w", pady=2)
+            self.textos_resultado[campo] = valor
+
+        cuaderno = ttk.Notebook(vista, style="Semaforo.TNotebook")
+        cuaderno.grid(row=1, column=1, sticky="nsew", pady=(12, 0))
+        tablas = []
+        for titulo, columnas in (("Conteos por intervalo", COLUMNAS_CONTEOS), ("Eventos de fase", COLUMNAS_EVENTOS)):
+            marco = tk.Frame(cuaderno, bg=COLOR_TARJETA, padx=8, pady=8)
+            tablas.append(self._crear_tabla(marco, columnas, FILAS_TABLA_DETALLE))
+            cuaderno.add(marco, text=titulo)
+        self.tabla_conteos, self.tabla_eventos = tablas
+        self._id_detalle: int | None = None
         return vista
+
+    def _crear_tabla(self, padre: tk.Frame, columnas: Columnas, filas: int) -> ttk.Treeview:
+        marco = tk.Frame(padre, bg=COLOR_TARJETA)
+        marco.pack(fill="both", expand=True)
+        tabla = ttk.Treeview(marco, columns=[clave for clave, _, _ in columnas], show="headings", height=filas,
+                             style="Semaforo.Treeview", selectmode="browse")
+        for clave, titulo, ancho in columnas:
+            tabla.heading(clave, text=titulo)
+            tabla.column(clave, width=round(ancho * self.escala), anchor="center")
+        barra = ttk.Scrollbar(marco, orient="vertical", command=tabla.yview)
+        tabla.configure(yscrollcommand=barra.set)
+        tabla.pack(side="left", fill="both", expand=True)
+        barra.pack(side="right", fill="y")
+        return tabla
+
+    @property
+    def ejecucion_resultados(self) -> int | None:
+        """CU-03: ejecución elegida en la vista Resultados (None si no hay ninguna)."""
+        seleccion = self.tabla_ejecuciones.selection()
+        return int(seleccion[0]) if seleccion else None
+
+    def actualizar_resultados(self) -> None:
+        """CU-03, RF-13: vuelve a leer las ejecuciones guardadas; conserva la elegida si sigue existiendo."""
+        elegida = self.ejecucion_resultados
+        resumenes = listar_ejecuciones(self._ruta_base)
+        self.tabla_ejecuciones.delete(*self.tabla_ejecuciones.get_children())
+        for resumen in resumenes:
+            self.tabla_ejecuciones.insert("", "end", iid=str(resumen.id_ejecucion), values=(
+                resumen.id_ejecucion, resumen.fecha_hora.replace("T", " "), ETIQUETA_ESTADO_EJECUCION[resumen.estado],
+                *(resumen.videos.get(p, "—") for p in POSICIONES_CARRIL), resumen.version_modelo))
+        self._mostrar_detalle(None)
+        ids = [resumen.id_ejecucion for resumen in resumenes]
+        if ids:
+            self.seleccionar_ejecucion(elegida if elegida in ids else ids[0])
+
+    def seleccionar_ejecucion(self, id_ejecucion: int) -> None:
+        """CU-03: elige una ejecución de la lista y muestra lo registrado."""
+        iid = str(id_ejecucion)
+        self.tabla_ejecuciones.selection_set(iid)
+        self.tabla_ejecuciones.see(iid)
+        self._mostrar_detalle_seleccionado()
+
+    def exportar_csv(self, ruta: Path | str | None = None) -> None:
+        """RF-14: guarda los conteos de la ejecución elegida en un CSV; sin `ruta`, la pide con el diálogo."""
+        id_ejecucion = self.ejecucion_resultados
+        if id_ejecucion is None:
+            messagebox.showwarning("Exportar CSV", "No hay ninguna ejecución elegida.")
+            return
+        if ruta is None:
+            RUTA_EXPORTACIONES.mkdir(parents=True, exist_ok=True)
+            ruta = filedialog.asksaveasfilename(
+                title=f"Exportar los conteos de la ejecución {id_ejecucion}", initialdir=RUTA_EXPORTACIONES.resolve(),
+                initialfile=nombre_exportacion(id_ejecucion), defaultextension=".csv",
+                filetypes=[("CSV (separado por punto y coma)", "*.csv")])
+            if not ruta:
+                return  # el operador cerró el diálogo
+        try:
+            filas = exportar_conteos(id_ejecucion, ruta, self._ruta_base)
+        except (OSError, ErrorConfiguracion) as error:  # p. ej. el archivo está abierto en Excel
+            registro.warning("%s", error)
+            messagebox.showerror("Exportar CSV", f"No se pudo guardar el archivo:\n{error}")
+            return
+        messagebox.showinfo("Exportar CSV", f"Ejecución {id_ejecucion}: {filas} filas de conteo guardadas en\n{ruta}")
+
+    def _mostrar_detalle_seleccionado(self) -> None:
+        id_ejecucion = self.ejecucion_resultados
+        if id_ejecucion is None or id_ejecucion == self._id_detalle:
+            return  # <<TreeviewSelect>> llega también después de seleccionar desde el código: no se relee
+        try:
+            detalle = detalle_ejecucion(id_ejecucion, self._ruta_base)
+        except ErrorConfiguracion as error:
+            registro.warning("%s", error)
+            messagebox.showerror("Resultados", str(error))
+            return
+        self._mostrar_detalle(detalle)
+
+    def _mostrar_detalle(self, detalle: DetalleEjecucion | None) -> None:
+        self._id_detalle = None if detalle is None else detalle.resumen.id_ejecucion
+        for tabla in (self.tabla_conteos, self.tabla_eventos):
+            tabla.delete(*tabla.get_children())
+        if detalle is None:
+            for etiqueta in self.textos_resultado.values():
+                etiqueta.configure(text="—")
+            return
+        resumen = detalle.resumen
+        valores = {"fecha_hora": resumen.fecha_hora.replace("T", " "),
+                   "estado": ETIQUETA_ESTADO_EJECUCION[resumen.estado], "version_modelo": resumen.version_modelo,
+                   **{f"video_{p}": resumen.videos.get(p, "—") for p in POSICIONES_CARRIL},
+                   **{campo: str(getattr(resumen.parametros, campo)) for campo in ETIQUETAS_PARAMETROS}}
+        for campo, etiqueta in self.textos_resultado.items():
+            etiqueta.configure(text=valores[campo])
+        for inicio, fin, posicion, cantidades in detalle.conteos:
+            self.tabla_conteos.insert("", "end", values=(
+                f"{inicio:g} – {fin:g}", posicion, *(cantidades[clase] for clase in Clase), sum(cantidades.values())))
+        for tipo, eventos in detalle.planes.items():
+            for evento in eventos:
+                self.tabla_eventos.insert("", "end", values=(
+                    ETIQUETA_PLAN[tipo], evento.marca_tiempo, evento.posicion, evento.estado.value.capitalize(),
+                    evento.duracion, evento.demanda_asociada))
+
+    def _crear_vista_validacion(self, padre: tk.Frame) -> tk.Frame:
+        """RF-15: conteo manual de la ejecución elegida en Resultados; error y precisión por carril y clase."""
+        vista = tk.Frame(padre, bg=COLOR_FONDO)
+        tarjeta = tk.Frame(vista, bg=COLOR_TARJETA, padx=20, pady=14)
+        tarjeta.pack(fill="x")
+        self.etiqueta_validacion = tk.Label(tarjeta, font=(FUENTE, TAM_DESTACADO, "bold"), bg=COLOR_TARJETA,
+                                            fg=COLOR_TEXTO)
+        self.etiqueta_validacion.pack(anchor="w")
+        instruccion(tarjeta, "1. En Resultados, exportá a CSV los conteos de la ejecución.\n"
+                             "2. Reemplazá la columna «cantidad» por el conteo manual.\n"
+                             "3. Cargá el archivo acá.").pack(fill="x", pady=(10, 12))
+        acciones = tk.Frame(tarjeta, bg=COLOR_TARJETA)
+        acciones.pack(fill="x")
+        BotonPlano(acciones, "Cargar conteo manual y validar…", self.validar, primario=True).pack(side="left")
+        self.resumen_validacion = tk.Label(acciones, font=(FUENTE, TAM_TEXTO, "bold"), bg=COLOR_TARJETA,
+                                           fg=COLOR_TEXTO_SUAVE, justify="left")
+        self.resumen_validacion.pack(side="left", padx=14)
+        marco = tk.Frame(vista, bg=COLOR_TARJETA, padx=8, pady=8)
+        marco.pack(fill="both", expand=True, pady=(12, 0))
+        self.tabla_validacion = self._crear_tabla(marco, COLUMNAS_VALIDACION, FILAS_TABLA_VALIDACION)
+        return vista
+
+    def _mostrar_ejecucion_a_validar(self) -> None:
+        id_ejecucion = self.ejecucion_resultados
+        self.etiqueta_validacion.configure(
+            text="Sin ejecuciones guardadas" if id_ejecucion is None
+            else f"Ejecución {id_ejecucion} (la elegida en Resultados)")
+
+    def validar(self, ruta: Path | str | None = None) -> None:
+        """RF-15 (CP-15): carga el conteo manual de la ejecución elegida y muestra error y precisión."""
+        id_ejecucion = self.ejecucion_resultados
+        if id_ejecucion is None:
+            messagebox.showwarning("Validación", "No hay ninguna ejecución para validar.")
+            return
+        if ruta is None:
+            ruta = filedialog.askopenfilename(
+                title=f"Conteo manual de la ejecución {id_ejecucion}", initialdir=RUTA_EXPORTACIONES.resolve(),
+                filetypes=[("CSV (separado por punto y coma)", "*.csv")])
+            if not ruta:
+                return  # el operador cerró el diálogo
+        try:
+            resultado = validar_ejecucion(id_ejecucion, ruta, self._ruta_base)
+        except ErrorConfiguracion as error:
+            registro.warning("%s", error)
+            messagebox.showerror("Conteo manual no válido", str(error))
+            return
+        self._mostrar_validacion(resultado)
+
+    def _mostrar_validacion(self, resultado: ResultadoValidacion) -> None:
+        self.tabla_validacion.delete(*self.tabla_validacion.get_children())
+        for metrica in (*resultado.metricas, resultado.total):
+            self.tabla_validacion.insert("", "end", values=(
+                "Total" if metrica.posicion is None else metrica.posicion,
+                "" if metrica.clase is None else ETIQUETA_CLASE[metrica.clase],
+                metrica.automatico, metrica.manual, metrica.error, formatear_precision(metrica.precision)))
+        precision = resultado.total.precision
+        texto = (f"{resultado.intervalos_comparados} intervalos comparados · precisión total "
+                 f"{formatear_precision(precision)} (meta RNF-02: ≥ {META_PRECISION:g} %)")
+        if resultado.intervalos_sin_par:
+            texto += f"\n{resultado.intervalos_sin_par} intervalos del conteo manual no tienen conteo automático"
+        cumple = precision is not None and precision >= META_PRECISION
+        self.resumen_validacion.configure(
+            text=texto, fg=LUZ_ENCENDIDA[EstadoSemaforo.VERDE if cumple else EstadoSemaforo.ROJO])
 
     # --- Navegación -----------------------------------------------------------
     def mostrar_vista(self, clave: str) -> None:
         """Muestra el módulo elegido en la barra lateral."""
         self._vista_actual = clave
+        if clave in ("resultados", "validacion"):
+            self.actualizar_resultados()  # CU-03: siempre lo último guardado (p. ej. tras un análisis)
+        if clave == "validacion":
+            self._mostrar_ejecucion_a_validar()
         self._vistas[clave].tkraise()
+        for etiqueta, lado in ((self._etiqueta_plan_listo, "left"), (self._etiqueta_ejecucion, "right")):
+            if clave == "panel":  # el estado de la ejecución solo hace falta junto a sus controles
+                etiqueta.pack(side=lado, padx=(18, 0) if lado == "left" else 0)
+            else:
+                etiqueta.pack_forget()
         titulos = {m.clave: m.titulo for m in MODULOS}
         self._titulo_vista.configure(text=titulos[clave])
         for otra in self._entradas_menu:
@@ -858,18 +1195,30 @@ class InterfazPrincipal(tk.Tk):
         fondo = COLOR_SUPERFICIE if activa or hover else COLOR_BARRA
         entrada.configure(bg=fondo)
         texto.configure(bg=fondo, fg=COLOR_TEXTO if activa or hover else COLOR_TEXTO_SUAVE,
-                        font=(FUENTE, 10, "bold" if activa else "normal"))
+                        font=(FUENTE, TAM_TEXTO, "bold" if activa else "normal"))
         indicador.configure(bg=COLOR_ACENTO if activa else fondo)
 
     # --- Recepción de mensajes del núcleo ---------------------------------------
     def _procesar_cola(self) -> None:
-        """Vacía la cola en el hilo de tkinter (nunca se tocan widgets desde otro hilo)."""
+        self.procesar_mensajes()
+        self.after(PERIODO_COLA_MS, self._procesar_cola)
+
+    def procesar_mensajes(self) -> None:
+        """Vacía la cola en el hilo de tkinter (nunca se tocan widgets desde otro hilo).
+
+        De los cuadros acumulados de un carril solo se dibuja el último: si el análisis va más rápido que la
+        pantalla, se saltan imágenes pero nunca conteos ni avisos.
+        """
+        mensajes: list[MensajeInterfaz] = []
         try:
             while True:
-                self._aplicar_mensaje(self.cola.get_nowait())
+                mensajes.append(self.cola.get_nowait())
         except queue.Empty:
             pass
-        self.after(PERIODO_COLA_MS, self._procesar_cola)
+        ultimo_cuadro = {m.posicion: i for i, m in enumerate(mensajes) if isinstance(m, CuadroCarril)}
+        for i, mensaje in enumerate(mensajes):
+            if not isinstance(mensaje, CuadroCarril) or ultimo_cuadro[mensaje.posicion] == i:
+                self._aplicar_mensaje(mensaje)
 
     def _aplicar_mensaje(self, mensaje: MensajeInterfaz) -> None:
         match mensaje:
@@ -877,8 +1226,12 @@ class InterfazPrincipal(tk.Tk):
                 self.mostrar_estados(estados)
             case ActualizacionCarril():
                 self.tarjetas[mensaje.posicion].mostrar_conteo(mensaje)
+            case CuadroCarril():
+                self.tarjetas[mensaje.posicion].mostrar_cuadro(mensaje.ppm)
             case ProgresoEjecucion():
                 self._mostrar_progreso(mensaje)
+            case ResultadoAnalisis():
+                self._terminar_analisis(mensaje)
 
     def mostrar_estados(self, estados: dict[int, EstadoSemaforo]) -> None:
         """HU-09 CA-02: punto de conexión con el plan; muestra el estado de cada carril."""
@@ -888,9 +1241,7 @@ class InterfazPrincipal(tk.Tk):
     def _mostrar_progreso(self, progreso: ProgresoEjecucion) -> None:
         self._etiqueta_tiempo.configure(
             text=f"{formatear_tiempo(progreso.marca_tiempo)} / {formatear_tiempo(progreso.duracion)}")
-        self._progreso.configure(value=progreso.marca_tiempo / progreso.duracion)
-        if progreso.estado is EstadoEjecucion.FINALIZADA:
-            self._mostrar_reproduccion(EstadoReproduccion.TERMINADA)
+        self._progreso.configure(value=progreso.marca_tiempo / progreso.duracion if progreso.duracion else 0)
 
     @property
     def estado_reproduccion(self) -> EstadoReproduccion:
@@ -905,14 +1256,25 @@ class InterfazPrincipal(tk.Tk):
     def _actualizar_botones(self, estado: EstadoReproduccion) -> None:
         self._estado_reproduccion = estado
         activa = estado in REPRODUCCION_ACTIVA
-        self.boton_iniciar.habilitar(not activa and self._duracion_comun is not None)
+        analizando = self._gestor_ejecucion is not None
+        libre = not activa and not analizando
+        self.boton_analizar.habilitar(libre and self._duracion_comun is not None)
+        self.boton_cancelar_analisis.habilitar(analizando)
+        self.boton_iniciar.habilitar(libre and self.id_ejecucion is not None)
+        for opcion in self._opciones_plan:
+            opcion.configure(state="normal" if libre else "disabled")  # HU-09 CA-04: se elige antes de iniciar
         self._boton_pausar.habilitar(activa)
         self._boton_pausar.configure(
             text="▶  Reanudar" if estado is EstadoReproduccion.PAUSADA else "⏸  Pausar")
         self._boton_detener.habilitar(activa)
 
     def destroy(self) -> None:
-        """Cierra la base de datos junto con la ventana."""
+        """Cierra la base de datos junto con la ventana; un análisis en curso se cancela (queda Abortado)."""
+        if self._gestor_ejecucion is not None:
+            self._gestor_ejecucion.cancelar()
+            self._gestor_ejecucion.esperar(ESPERA_CIERRE_SEG)
+        self._cancelar_tick()
+        self._demostracion.cerrar()
         self._gestor_zonas.cerrar()
         super().destroy()
 
@@ -925,6 +1287,7 @@ class InterfazPrincipal(tk.Tk):
     def _revisar_videos(self) -> None:
         """HU-01 CA-05, CA-06: Iniciar se habilita solo con 3 videos de iguales fps."""
         cargados = {p: t.video.metadatos for p, t in self.tarjetas.items() if t.video is not None}
+        self._mostrar_ejecucion(None)  # con otros videos, los planes anteriores ya no corresponden
         self._duracion_comun = None
         if len(cargados) == NUM_CARRILES:
             try:
@@ -936,22 +1299,131 @@ class InterfazPrincipal(tk.Tk):
         self._etiqueta_tiempo.configure(text=f"00:00 / {formatear_tiempo(duracion)}")
         self._actualizar_botones(self._estado_reproduccion)
 
-    # --- Demostración (RF-16) -------------------------------------------------
-    def _iniciar_demo(self) -> None:
-        self._simulador = SimuladorDemostracion(duracion=self._duracion_comun)
+    # --- Análisis (CU-02, HU-07) ---------------------------------------------------
+    def iniciar_analisis(self) -> None:
+        """CU-02, HU-07: analiza los tres videos en un hilo aparte y muestra sus cuadros anotados (sin semáforo)."""
+        carriles = {p: CarrilAnalisis(t.video.metadatos, t.id_video, t.zona)
+                    for p, t in self.tarjetas.items() if t.video is not None}
+        if len(carriles) < NUM_CARRILES:
+            return
+        gestor = self._fabrica_ejecucion(self.cola.put)
+        gc.collect()  # libera aquí las imágenes de ventanas cerradas: tkinter falla si se liberan desde otro hilo
+        try:
+            gestor.iniciar(carriles, self._parametros, {p: t.tamano_video() for p, t in self.tarjetas.items()})
+        except (ErrorVideo, ErrorConfiguracion) as error:
+            registro.warning("%s", error)
+            messagebox.showerror("No se puede iniciar el análisis", str(error))
+            return
+        self._gestor_ejecucion = gestor
+        self._mostrar_analisis(True)
+
+    def cancelar_analisis(self) -> None:
+        """CU-02: pide cancelar; al confirmarse llega el resultado Abortada (los conteos guardados se conservan)."""
+        if self._gestor_ejecucion is not None:
+            self._gestor_ejecucion.cancelar()
+            self.boton_cancelar_analisis.habilitar(False)
+
+    def _mostrar_analisis(self, en_curso: bool) -> None:
+        for tarjeta in self.tarjetas.values():
+            tarjeta.modo_analisis(en_curso)
+        if en_curso:
+            self._etiqueta_ejecucion.configure(text="●  Analizando", fg=COLOR_ACENTO)
+            self._actualizar_botones(self._estado_reproduccion)
+        else:
+            self._mostrar_reproduccion(self._estado_reproduccion)
+
+    def _terminar_analisis(self, resultado: ResultadoAnalisis) -> None:
+        """CU-02: Finalizada (planes generados) o Abortada (se informa que el análisis se interrumpió)."""
+        self._gestor_ejecucion = None
+        if resultado.estado is EstadoEjecucion.FINALIZADA:
+            self._mostrar_ejecucion(resultado.id_ejecucion)
+            self._mostrar_analisis(False)
+            messagebox.showinfo(f"Ejecución {resultado.id_ejecucion}", resultado.detalle)
+        else:
+            self._mostrar_analisis(False)
+            messagebox.showwarning(f"Ejecución {resultado.id_ejecucion}: análisis interrumpido", resultado.detalle)
+
+    # --- Demostración y comparación (CU-06, HU-09) -------------------------------------
+    def _mostrar_ejecucion(self, id_ejecucion: int | None) -> None:
+        """HU-09: la ejecución cuyos planes se pueden reproducir y comparar (None si no hay)."""
+        self.id_ejecucion = id_ejecucion
+        if id_ejecucion is None:
+            self._etiqueta_plan_listo.configure(text="Sin ejecución analizada")
+        else:
+            self._etiqueta_plan_listo.configure(text=f"Ejecución {id_ejecucion} · planes listos")
+            try:
+                self.mostrar_comparacion(comparar_planes(id_ejecucion, self._ruta_base))
+            except ErrorConfiguracion as error:
+                registro.warning("%s", error)
+                messagebox.showerror("Comparación de planes", str(error))
+        self._actualizar_botones(self._estado_reproduccion)
+
+    def mostrar_comparacion(self, metricas: dict[TipoPlan, MetricasPlan]) -> None:
+        """HU-09 CA-05 / RF-17: completa la tabla; resalta en verde el plan con el menor valor de cada fila."""
+        valores: dict[tuple[int | str, str], dict[TipoPlan, int]] = {}
+        for tipo, m in metricas.items():
+            for posicion in POSICIONES_CARRIL:
+                valores.setdefault((posicion, "verde"), {})[tipo] = m.verde_sin_demanda[posicion]
+                valores.setdefault((posicion, "espera"), {})[tipo] = m.espera_acumulada[posicion]
+            valores.setdefault((FILA_TOTAL, "verde"), {})[tipo] = m.total_verde_sin_demanda
+            valores.setdefault((FILA_TOTAL, "espera"), {})[tipo] = m.total_espera_acumulada
+        for (fila, metrica), por_plan in valores.items():
+            menor = min(por_plan.values())
+            empate = len(set(por_plan.values())) == 1
+            for tipo, valor in por_plan.items():
+                color = LUZ_ENCENDIDA[EstadoSemaforo.VERDE] if valor == menor and not empate else COLOR_TEXTO
+                self.celdas_comparacion[(fila, metrica, tipo)].configure(text=str(valor), fg=color)
+
+    def texto_comparacion(self, fila: int | str, metrica: str, tipo: TipoPlan) -> str:
+        """Texto de una celda de la tabla de comparación (fila = posición del carril o FILA_TOTAL)."""
+        return self.celdas_comparacion[(fila, metrica, tipo)].cget("text")
+
+    @property
+    def plan_elegido(self) -> TipoPlan:
+        """HU-09 CA-04: plan que se reproducirá al iniciar."""
+        return TipoPlan(self._plan.get())
+
+    def elegir_plan(self, tipo: TipoPlan) -> None:
+        """HU-09 CA-04: el operador elige el plan RECOMENDADO o el FIJO antes de iniciar."""
+        self._plan.set(tipo.value)
+
+    def iniciar_demostracion(self) -> None:
+        """HU-09 CA-01, CA-04 / RF-16: reproduce desde el inicio el plan elegido, sin modelo y sin escribir."""
+        if self.id_ejecucion is None:
+            return
+        carriles = {p: CarrilAnalisis(t.video.metadatos, t.id_video, t.zona) for p, t in self.tarjetas.items()}
+        try:
+            mensajes = self._demostracion.cargar_plan(self.id_ejecucion, self.plan_elegido, carriles,
+                                                      {p: t.tamano_video() for p, t in self.tarjetas.items()})
+        except (ErrorVideo, ErrorConfiguracion) as error:
+            registro.warning("%s", error)
+            messagebox.showerror("No se puede iniciar la demostración", str(error))
+            return
+        for tarjeta in self.tarjetas.values():
+            tarjeta.habilitar_edicion(False)
+        self._aplicar_mensajes(mensajes)
         self._mostrar_reproduccion(EstadoReproduccion.REPRODUCIENDO)
         self._programar_tick()
+
+    def avanzar_demostracion(self) -> None:
+        """RF-16: un tic de la reproducción (DEMO_TICK_MS de reloj × velocidad); al llegar al final termina."""
+        self._aplicar_mensajes(self._demostracion.avanzar(DEMO_TICK_MS / 1000))
+        if self._demostracion.terminado:
+            self._terminar_reproduccion(EstadoReproduccion.TERMINADA)
+
+    def _aplicar_mensajes(self, mensajes: list[MensajeInterfaz]) -> None:
+        for mensaje in mensajes:
+            self._aplicar_mensaje(mensaje)
 
     def _programar_tick(self) -> None:
         self._tick_pendiente = self.after(DEMO_TICK_MS, self._tick_demo)
 
     def _tick_demo(self) -> None:
-        reproduciendo = self._estado_reproduccion is EstadoReproduccion.REPRODUCIENDO
-        if self._simulador is None or not reproduciendo:
+        self._tick_pendiente = None
+        if self._estado_reproduccion is not EstadoReproduccion.REPRODUCIENDO:
             return
-        for mensaje in self._simulador.avanzar():
-            self.cola.put(mensaje)
-        if not self._simulador.terminado:
+        self.avanzar_demostracion()
+        if self._estado_reproduccion is EstadoReproduccion.REPRODUCIENDO:
             self._programar_tick()
 
     def _cancelar_tick(self) -> None:
@@ -970,9 +1442,21 @@ class InterfazPrincipal(tk.Tk):
 
     def detener_demo(self) -> None:
         """HU-09 CA-03: detiene la reproducción sin tocar la ejecución ni la base."""
+        self._terminar_reproduccion(EstadoReproduccion.DETENIDA)
+
+    def alternar_velocidad(self) -> None:
+        """HU-09 CA-03: alterna entre velocidad normal (×1) y doble (×2), también durante la reproducción."""
+        actual = VELOCIDADES_DEMOSTRACION.index(self._demostracion.velocidad)
+        factor = VELOCIDADES_DEMOSTRACION[(actual + 1) % len(VELOCIDADES_DEMOSTRACION)]
+        self._demostracion.cambiar_velocidad(factor)
+        self.boton_velocidad.configure(text=f"×{factor}")
+
+    def _terminar_reproduccion(self, estado: EstadoReproduccion) -> None:
         self._cancelar_tick()
-        self._simulador = None
-        self._mostrar_reproduccion(EstadoReproduccion.DETENIDA)
+        self._demostracion.cerrar()
+        for tarjeta in self.tarjetas.values():
+            tarjeta.habilitar_edicion(True)
+        self._mostrar_reproduccion(estado)
 
 
 def _activar_dpi() -> None:
@@ -984,6 +1468,9 @@ def _activar_dpi() -> None:
 
 
 def iniciar_interfaz() -> None:
-    """Abre la ventana principal y entrega el control al bucle de tkinter."""
+    """Abre la ventana principal maximizada (más alto para los videos) y entrega el control al bucle de tkinter."""
     _activar_dpi()
-    InterfazPrincipal().mainloop()
+    registrar_fuentes()
+    ventana = InterfazPrincipal()
+    ventana.state("zoomed")
+    ventana.mainloop()

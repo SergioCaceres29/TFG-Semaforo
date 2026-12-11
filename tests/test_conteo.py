@@ -116,14 +116,30 @@ class TestConsolidacionPorIntervalo(unittest.TestCase):
         self.assertEqual(cuadros_de_cierre, [300, 600, 900])
         self.assertEqual(limites, [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)])
 
+    def test_cp19_anticipa_el_cuadro_de_cierre(self):
+        """RNF-03: antes de detectar se sabe si t cierra el intervalo, para no saltear nunca ese cuadro."""
+        fps = 29.97
+        anticipados, cuadros_de_cierre = [], []
+        for n, t in enumerate(tiempos(fps, 35)):
+            if self.contador.cierra_intervalo(t):
+                anticipados.append(n)
+            if self.contador.acumular_por_intervalo(t, {}):
+                cuadros_de_cierre.append(n)
+        self.assertEqual(anticipados, cuadros_de_cierre)
+        self.assertEqual(anticipados, [300, 600, 900])
+
 
 class TestPrecisionDelConteo(unittest.TestCase):
-    @unittest.skip("Manual: requiere el conteo manual de referencia (QA) y RF-15; se mide al cierre")
+    @unittest.skip("Manual: necesita best.pt, los videos reales y las zonas con que se hizo el conteo manual")
     def test_cp18_ca04_precision_frente_al_conteo_manual(self):
         """HU-04 CA-04 / RNF-02: precisión ≥ 90 % frente al conteo manual en los videos de validación.
 
-        Procedimiento: contar a mano, en el cuadro de cierre de cada intervalo, los vehículos por clase dentro
-        de cada zona (mismo criterio que RN-03); cargarlo con RF-15 y comparar con los conteos de la ejecución.
+        Conteo manual de referencia: `datos/validacion/conteo_manual_referencia.csv` (vehículos por clase dentro de
+        cada zona en el cuadro de cierre del intervalo 0–10 s, mismo criterio que RN-03).
+        Procedimiento: en la app, cargar los tres videos, trazar las zonas con que se contó, analizar con los
+        parámetros iniciales (intervalo 10 s) y, en Validación, cargar ese CSV; la precisión total debe ser ≥ 90 %.
+        Resultado (10/12/2026): precisión total 58,2 % en 18 intervalos de los tres carriles. CP-18 rechazado y
+        RNF-02 no cumple; se declara como limitación del prototipo (R-14: el dataset tiene otro encuadre).
         """
 
 
